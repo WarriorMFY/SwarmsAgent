@@ -1,0 +1,7 @@
+.venv/
+.env
+agent_workspace/
+runs/
+__pycache__/
+*.pyc
+*.log

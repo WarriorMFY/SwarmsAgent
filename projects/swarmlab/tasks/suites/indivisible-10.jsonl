@@ -1,0 +1,10 @@
+{"id": "ind-01", "prompt": "12! / 11! 等于多少？只输出数字。", "grader": "exact", "expect": "12"}
+{"id": "ind-02", "prompt": "1 到 100 的所有整数之和是多少？只输出数字。", "grader": "exact", "expect": "5050"}
+{"id": "ind-03", "prompt": "地球上最深的海沟叫什么？只回答名称。", "grader": "keywords", "keywords": ["马里亚纳"], "min_keywords": 1.0}
+{"id": "ind-04", "prompt": "二进制 1011 对应的十进制是多少？只输出数字。", "grader": "exact", "expect": "11"}
+{"id": "ind-05", "prompt": "HTTP 状态码 404 表示什么？只回答含义。", "grader": "keywords", "keywords": ["未找到", "不存在"], "min_keywords": 0.5}
+{"id": "ind-06", "prompt": "长江是中国最长的河流吗？只回答『是』或『否』。", "grader": "exact", "expect": "是"}
+{"id": "ind-07", "prompt": "在 IEEE 754 双精度下，0.1 + 0.2 是否精确等于 0.3？只回答『是』或『否』。", "grader": "exact", "expect": "否"}
+{"id": "ind-08", "prompt": "列出三种 HTTP 请求方法名，用逗号分隔。", "grader": "keywords", "keywords": ["GET", "POST", "PUT"], "min_keywords": 0.66}
+{"id": "ind-09", "prompt": "快速排序的平均时间复杂度是多少？只输出大 O 表达式。", "grader": "keywords", "keywords": ["nlogn"], "min_keywords": 1.0}
+{"id": "ind-10", "prompt": "SQL 中用于对结果去重的关键字是什么？只输出关键字。", "grader": "keywords", "keywords": ["DISTINCT"], "min_keywords": 1.0}

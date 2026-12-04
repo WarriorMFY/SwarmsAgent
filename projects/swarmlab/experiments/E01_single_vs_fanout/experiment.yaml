@@ -1,0 +1,42 @@
+# E01：单 Agent（等成本） vs 扇出/扇入
+#
+# 预注册：本文件在跑实验前写定，跑完后不得修改假设与阈值。
+# 如果结论需要新假设，另开 E0x 实验目录，不改这里的数字。
+
+id: E01
+name: single_vs_fanout
+
+hypothesis: |
+  1. 在可分解的多维度分析任务（decomp-10）上，扇出/扇入相对单 Agent 能带来
+     可测的质量提升，且提升幅度足以覆盖其成本倍数。
+  2. 在单点事实类任务（indivisible-10）上，扇出/扇入不会带来质量提升，
+     只会线性放大 token 成本与延迟。
+  3. 若把同样的预算给单 Agent（single_x2），其质量应低于扇出/扇入——
+     否则说明多 Agent 的收益来自「多花了几轮 token」，而不是编排本身。
+
+# 判定规则（report 出来后逐条核对，写进 findings/）
+decision_rule:
+  quality_gain_min: 0.10 # 质量(0-1)绝对提升 >= 0.10 才算有效
+  cost_ratio_max: 1.5 # token 成本 <= 基线的 1.5 倍
+  latency_p95_ratio_max: 2.0 # p95 延迟 <= 基线的 2 倍
+
+suites:
+  - decomp-10
+  - indivisible-10
+
+repeats: 1
+
+topologies:
+  - name: single
+    config:
+      max_loops: 1
+  - name: single
+    label: single_x2
+    config:
+      max_loops: 2
+  - name: fanout_fanin
+    config:
+      backend: networkx
+
+judge:
+  enabled: true

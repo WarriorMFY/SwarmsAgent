@@ -1,0 +1,2 @@
+# fast 额外依赖会一并安装 routehub（模型调用网关）与 rustworkx（Rust 图后端）
+swarms[fast]>=18.0.0

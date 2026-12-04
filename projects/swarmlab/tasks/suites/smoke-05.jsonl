@@ -1,0 +1,5 @@
+{"id": "smoke-01", "prompt": "9 的平方根是多少？只输出数字。", "grader": "exact", "expect": "3", "note": "极简算术，主要验证链路"}
+{"id": "smoke-02", "prompt": "用一句话说明什么是 DAG。", "grader": "keywords", "keywords": ["有向", "无环"], "min_keywords": 1.0}
+{"id": "smoke-03", "prompt": "列出 Python 中三种可变（mutable）内置数据类型，只列名称。", "grader": "keywords", "keywords": ["列表", "list", "字典", "dict", "集合", "set"], "min_keywords": 0.5, "note": "中英文均可，命中 3/6 即通过"}
+{"id": "smoke-04", "prompt": "CUDA 中一个 block 最多可以包含多少个线程？只输出数字。", "grader": "exact", "expect": "1024"}
+{"id": "smoke-05", "prompt": "简述家用储能系统的两个核心技术风险。", "grader": "judge", "rubric": "必须给出恰好两个技术层面的风险（如热失控/安全、循环寿命衰减、并网与逆变器兼容等），每个风险需有具体技术说明；只说『有风险』不得分；不得编造具体统计数字。"}
