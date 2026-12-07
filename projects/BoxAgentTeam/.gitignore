@@ -1,0 +1,8 @@
+# 本地运行产物：消息流水、工单、产品包、内部文稿、交付件与服务日志都不进版本库
+# （代码会自己重建目录；想连样例产物一起入库，删掉 data/ 下这几行即可）
+data/messages.jsonl
+data/tickets.jsonl
+data/deliverables/
+data/packages/
+data/internal/
+data/*.log

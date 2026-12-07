@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BAT · BoxAgentTeam</title>
+<style>
+  :root {
+    --bg: #ededed;
+    --panel: #ffffff;
+    --line: #dedede;
+    --text: #1f2328;
+    --sub: #8a8f98;
+    --brand: #c8102e;
+    --mine: #95ec69;
+    --link: #1e6fd9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 15px/1.6 "Microsoft YaHei", system-ui, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    background: #f7f7f7;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 16px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+  }
+  .logo {
+    font-weight: 700;
+    font-size: 16px;
+    color: var(--brand);
+    letter-spacing: .5px;
+  }
+  header .sub { color: var(--sub); font-size: 12px; }
+  header .spacer { flex: 1; }
+  header input {
+    width: 88px;
+    padding: 4px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-size: 12px;
+    background: #fff;
+    outline: none;
+  }
+  header input:focus { border-color: var(--link); }
+  .status { font-size: 12px; color: var(--sub); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #b9bec6; }
+  .dot.on { background: #22a06b; }
+  .dot.busy { background: #e2a03f; }
+
+  main { flex: 1; overflow-y: auto; padding: 16px 12px 8px; }
+  .wrap { max-width: 720px; margin: 0 auto; }
+
+  .row { display: flex; margin-bottom: 14px; }
+  .row.mine { justify-content: flex-end; }
+  .bubble {
+    max-width: min(560px, 80%);
+    background: var(--panel);
+    border-radius: 8px;
+    padding: 9px 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    box-shadow: 0 1px 0 rgba(0, 0, 0, .03);
+  }
+  .row.mine .bubble { background: var(--mine); }
+  .who { font-size: 12px; color: var(--sub); margin-bottom: 3px; }
+  .row.mine .who { text-align: right; }
+
+  /* 系统提示：居中灰条，不进气泡流 */
+  .sys { text-align: center; margin: 12px 0; }
+  .sys span {
+    display: inline-block;
+    max-width: 80%;
+    background: #dcdcdc;
+    color: #5c5c5c;
+    font-size: 12px;
+    padding: 3px 10px;
+    border-radius: 10px;
+    word-break: break-word;
+  }
+
+  /* 聊天框内的文件卡片 */
+  .file {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 8px;
+    padding: 10px 12px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    text-decoration: none;
+    color: var(--text);
+  }
+  .file:hover { background: #f4f8ff; border-color: #cfe0ff; }
+  .file .ext {
+    flex: 0 0 36px;
+    width: 36px;
+    height: 36px;
+    border-radius: 6px;
+    background: #eef3ff;
+    color: var(--link);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .5px;
+  }
+  .file .meta { min-width: 0; }
+  .file .name {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .file .hint { font-size: 11px; color: var(--sub); }
+  .try {
+    display: inline-block;
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--link);
+    text-decoration: none;
+  }
+  .try:hover { text-decoration: underline; }
+
+  .empty { color: var(--sub); text-align: center; margin-top: 52px; line-height: 2; }
+  .empty .id { font-size: 12px; color: #b3b7bd; }
+
+  footer {
+    background: #f7f7f7;
+    border-top: 1px solid var(--line);
+    padding: 10px 12px;
+    flex: 0 0 auto;
+  }
+  .composer {
+    max-width: 720px;
+    margin: 0 auto;
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+  }
+  .composer textarea {
+    flex: 1;
+    resize: none;
+    height: 44px;
+    max-height: 140px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font: inherit;
+    background: #fff;
+    outline: none;
+  }
+  .composer textarea:focus { border-color: var(--link); }
+  .composer button {
+    height: 44px;
+    padding: 0 22px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--brand);
+    color: #fff;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .composer button:disabled { background: #c9ccd1; cursor: default; }
+  .tip { max-width: 720px; margin: 6px auto 0; color: var(--sub); font-size: 11px; }
+
+  @media (max-width: 860px) {
+    header .sub { display: none; }
+    .bubble { max-width: 84%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">BAT</span>
+  <span class="sub">BoxAgentTeam · 拳击指导软件研发团队</span>
+  <span class="spacer"></span>
+  <input id="nick" maxlength="12" title="你的称呼" placeholder="称呼">
+  <span class="status"><span id="dot" class="dot"></span><span id="statusText">连接中…</span></span>
+</header>
+
+<main>
+  <div id="feed" class="wrap"></div>
+</main>
+
+<footer>
+  <div class="composer">
+    <textarea id="input" placeholder="描述你的需求，例如：想给拳馆做一个学员动作纠正的网页工具……"></textarea>
+    <button id="send">发送</button>
+  </div>
+  <div class="tip">Enter 发送 · Shift+Enter 换行</div>
+</footer>
+
+<script>
+(function () {
+  const feed = document.getElementById('feed');
+  const input = document.getElementById('input');
+  const sendBtn = document.getElementById('send');
+  const dot = document.getElementById('dot');
+  const statusText = document.getElementById('statusText');
+  const nick = document.getElementById('nick');
+
+  let lastId = 0;
+  let timer = null;
+  let busy = false;
+  let online = false;
+  let emptyEl = null;
+
+  // 客户身份：浏览器本地生成，服务端靠它把消息与工单归到同一个人名下。
+  // 不用昵称做归属——两个人可以都叫「客户」。
+  function clientId() {
+    let v = localStorage.getItem('bat.cid');
+    if (!v) {
+      v = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      localStorage.setItem('bat.cid', v);
+    }
+    return v;
+  }
+  const cid = clientId();
+
+  function showEmpty() {
+    if (emptyEl) return;
+    emptyEl = document.createElement('div');
+    emptyEl.className = 'empty';
+    emptyEl.innerHTML = '把你想做的拳击指导软件需求发出来，<br>前台客服会第一时间接待。' +
+      '<div class="id">本机身份 ' + cid.slice(0, 8) + ' · 换一个浏览器就是另一位客户</div>';
+    feed.appendChild(emptyEl);
+  }
+
+  function clearFeed() {
+    feed.innerHTML = '';
+    emptyEl = null;
+    lastId = 0;
+    showEmpty();
+  }
+
+  // 昵称按身份存：切 cid 后不能把上一个客户的名字带到新帖子里
+  const nickKey = 'bat.nick.' + cid;
+  nick.value = localStorage.getItem(nickKey) || localStorage.getItem('bat.nick') || '客户';
+  nick.addEventListener('change', () => {
+    const v = nick.value.trim() || '客户';
+    nick.value = v;
+    localStorage.setItem(nickKey, v);
+  });
+
+  function setStatus() {
+    dot.className = 'dot' + (online ? (busy ? ' busy' : ' on') : '');
+    statusText.textContent = !online
+      ? '连接断开，重试中…'
+      : busy ? '前台客服正在回复…' : '客服在线';
+  }
+
+  // 交付物直接做成聊天里的文件卡片：下载产品包 + 有目录就能在线试用
+  function fileCard(name, pkg) {
+    const wrap = document.createElement('div');
+
+    const a = document.createElement('a');
+    a.className = 'file';
+    a.href = '/deliverables/' + encodeURIComponent(name);
+    a.setAttribute('download', '');
+
+    const ext = document.createElement('div');
+    ext.className = 'ext';
+    const suffix = name.indexOf('.') > -1 ? name.split('.').pop() : 'file';
+    ext.textContent = suffix.slice(0, 4).toUpperCase();
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const title = document.createElement('div');
+    title.className = 'name';
+    title.textContent = name;
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.textContent = '产品包 · 点一下下载';
+    meta.appendChild(title);
+    meta.appendChild(hint);
+
+    a.appendChild(ext);
+    a.appendChild(meta);
+    wrap.appendChild(a);
+
+    if (pkg) {
+      const tryLink = document.createElement('a');
+      tryLink.className = 'try';
+      tryLink.href = '/packages/' + encodeURIComponent(pkg) + '/';
+      tryLink.target = '_blank';
+      tryLink.rel = 'noopener';
+      tryLink.textContent = '在线试用 →';
+      wrap.appendChild(tryLink);
+    }
+    return wrap;
+  }
+
+  function addMessage(m) {
+    if (document.getElementById('m' + m.id)) return;
+    if (emptyEl) {
+      emptyEl.remove();
+      emptyEl = null;
+    }
+
+    if (m.role === 'system') {
+      const div = document.createElement('div');
+      div.className = 'sys';
+      div.id = 'm' + m.id;
+      const chip = document.createElement('span');
+      chip.textContent = m.content;
+      div.appendChild(chip);
+      feed.appendChild(div);
+      return;
+    }
+
+    const mine = m.role === 'user';
+    const row = document.createElement('div');
+    row.className = 'row' + (mine ? ' mine' : '');
+    row.id = 'm' + m.id;
+
+    const box = document.createElement('div');
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.textContent = (m.author || (mine ? '客户' : '前台客服')) + ' · ' + (m.ts || '').replace('T', ' ');
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = m.content;
+    if (m.file) bubble.appendChild(fileCard(m.file, m.package));
+
+    box.appendChild(who);
+    box.appendChild(bubble);
+    row.appendChild(box);
+    feed.appendChild(row);
+  }
+
+  function scrollDown() {
+    const main = document.querySelector('main');
+    main.scrollTop = main.scrollHeight;
+  }
+
+  async function tick() {
+    clearTimeout(timer);
+    try {
+      const res = await fetch('/api/state?since=' + lastId + '&cid=' + encodeURIComponent(cid));
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      online = true;
+      const latest = typeof data.latest === 'number' ? data.latest : 0;
+      if (lastId > latest) {
+        // 服务端消息被清空或回滚（重启/清库），旧游标永远拉不到东西，重拉全量
+        clearFeed();
+        return tick();
+      }
+      const msgs = data.messages || [];
+      msgs.forEach(function (m) {
+        addMessage(m);
+        if (m.id > lastId) lastId = m.id;
+      });
+      busy = (data.pending || 0) > 0;
+      if (msgs.length) scrollDown();
+      setStatus();
+    } catch (err) {
+      online = false;
+      busy = false;
+      setStatus();
+    }
+    timer = setTimeout(tick, 1000);
+  }
+
+  async function send() {
+    const content = input.value.trim();
+    if (!content) return;
+    sendBtn.disabled = true;
+    try {
+      const res = await fetch('/api/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: content, author: nick.value.trim() || '客户', cid: cid })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(function () { return {}; });
+        alert(err.error || '发送失败');
+        return;
+      }
+      input.value = '';
+      await tick();
+    } catch (err) {
+      alert('网络异常，消息未发出');
+    } finally {
+      sendBtn.disabled = false;
+      input.focus();
+    }
+  }
+
+  sendBtn.addEventListener('click', send);
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      send();
+    }
+  });
+
+  showEmpty();
+  tick();
+})();
+</script>
+</body>
+</html>
