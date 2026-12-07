@@ -19,7 +19,8 @@
 ├── .venv/                    共享虚拟环境（不提交）
 ├── doc/                      (没有审核通过，不要参考)
 ├── projects/                 一个项目一个目录
-│   └── swarmlab/             AI应用开发的一个Demo
+│   ├── swarmlab/             AI应用开发的一个Demo
+│   └── BoxAgentTeam/         拳击指导软件研发团队（L3 AI 应用）：贴吧式网页 + 客服/研发 Agent 协作交付产品包
 └── AGENTS.md                 根目录唯一文件：本文
 ```
 
