@@ -27,7 +27,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from bat import config, store
+from bat import config, observe, store
 
 
 def open_tickets(limit: int = 1) -> List[Dict[str, Any]]:
@@ -146,6 +146,12 @@ def deliver(ticket_id: str, note: str = "") -> Optional[Dict[str, Any]]:
     """
     files = package_files(ticket_id)
     if not files:
+        observe.count("dev.deliver_empty")
+        return None
+    if get_ticket(ticket_id) is None:
+        # 模型有时会把工单号写错：包里就算有文件，也不能凭空造一张单的交付
+        observe.count("dev.deliver_orphan")
+        observe.event("dev.deliver_orphan", ticket=ticket_id, files=len(files))
         return None
 
     config.ensure_dirs()

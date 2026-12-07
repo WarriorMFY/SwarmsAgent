@@ -18,6 +18,15 @@ _LOOP_MARK = re.compile(r"(?im)^\s*#{0,3}\s*End of Loop\s*\d+\s*$")
 _FINAL_MARK = re.compile(r"(?im)^\s*\*{0,2}\s*Final Answer:?\s*\*{0,2}\s*$")
 
 
+class AgentBusy(RuntimeError):
+    """上一个任务还没跑完（Agent 实例不是线程安全的，只能串行）。
+
+    单独一个异常类型，是为了让调度层能分清「忙」和「错」：
+    忙 → 工单/消息退回队列，不算失败、不累加重试次数；
+    错 → 计一次失败，按上限决定是否放弃。
+    """
+
+
 def has_tool_calls(response: Any) -> bool:
     """本轮模型是否请求了工具调用。"""
     if response is None or isinstance(response, str):

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 # 允许直接 `python server.py` 运行：把本项目目录放进 sys.path
@@ -31,11 +32,30 @@ def main() -> None:
     parser.add_argument("--reload", action="store_true", help="代码变更自动重载")
     args = parser.parse_args()
 
+    # 日志双写：控制台给人看，文件给事后查（2MB 轮转，留 3 代）
+    handlers: list = [logging.StreamHandler()]
+    try:
+        config.ensure_dirs()
+        handlers.append(
+            RotatingFileHandler(
+                config.LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+            )
+        )
+    except OSError:  # 目录只读时不能因为日志就起不来
+        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=handlers,
     )
     config.ensure_dirs()
+
+    logging.getLogger("bat").warning(
+        "BAT v%s 启动中：http://%s:%s/  （自检：python -m bat.cli health / probe / diag）",
+        config.VERSION,
+        args.host,
+        args.port,
+    )
 
     uvicorn.run(
         "bat.web:app",

@@ -5,3 +5,6 @@ runs/
 __pycache__/
 *.pyc
 *.log
+
+# 运行时数据：客户消息、工单、交付包、长跑证据都不进仓库
+projects/*/data/

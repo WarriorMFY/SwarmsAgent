@@ -13,12 +13,13 @@
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from swarms import Agent
 
-from bat import config, store
-from bat.agent_io import clean_text, turn_finished
+from bat import config, observe, store
+from bat.agent_io import AgentBusy, clean_text, turn_finished
 from bat.quiet import silence
 
 SYSTEM_PROMPT = (
@@ -54,6 +55,89 @@ _current_message: Optional[Dict[str, Any]] = None
 def _set_current(message: Optional[Dict[str, Any]]) -> None:
     global _current_message
     _current_message = message
+
+
+# ── 模型熔断 ───────────────────────────────────────────────
+# 401 / 欠费 / 断网这类故障，重试再多次也不会自愈；反而每条消息都要
+# 白等「两次模型调用 + 退避」约 11 秒，客户看到的就是「发了不回」。
+# 连续失败到阈值就打开熔断：窗口内直接给降级答复，冷却后自动半开试探，
+# 一次成功即完全复位。
+_breaker: Dict[str, Any] = {
+    "consecutive": 0,
+    "opened_at": 0.0,
+    "cooldown": 0.0,
+    "level": 0,
+    "last_error": "",
+}
+_breaker_lock = threading.Lock()
+
+
+def breaker_state() -> Dict[str, Any]:
+    """熔断现状：开着就别再拿客户消息去撞模型。"""
+    with _breaker_lock:
+        remain = 0.0
+        if _breaker["opened_at"]:
+            remain = max(0.0, _breaker["opened_at"] + _breaker["cooldown"] - time.time())
+        return {
+            "open": remain > 0,
+            "remain_s": round(remain, 1),
+            "level": _breaker["level"],
+            "consecutive": _breaker["consecutive"],
+            "last_error": _breaker["last_error"],
+        }
+
+
+def reset_breaker() -> None:
+    """手动复位（测试与运维用）：清空失败计数与熔断窗口。"""
+    with _breaker_lock:
+        _breaker.update(consecutive=0, opened_at=0.0, cooldown=0.0, level=0, last_error="")
+
+
+def note_model_result(ok: bool, error: str = "") -> Dict[str, Any]:
+    """记一次模型调用结果：成功即复位，连续失败到阈值就打开熔断。
+
+    返回熔断现状，调用方不必再查一次。
+    """
+    with _breaker_lock:
+        continue_on = False
+        if ok:
+            was_open = _breaker["opened_at"] > 0
+            _breaker.update(consecutive=0, opened_at=0.0, cooldown=0.0, level=0, last_error="")
+        else:
+            was_open = False
+            _breaker["consecutive"] += 1
+            _breaker["last_error"] = error[:200]
+            # 冷却已过还没恢复成功（半开探测又失败）：必须重新打开，
+            # 否则窗口一过就再也不会拦，熔断变成一次性开关。
+            expired = bool(_breaker["opened_at"]) and time.time() >= (
+                _breaker["opened_at"] + _breaker["cooldown"]
+            )
+            if _breaker["consecutive"] >= config.CS_BREAKER_THRESHOLD and (
+                not _breaker["opened_at"] or expired
+            ):
+                cooldown = min(
+                    config.CS_BREAKER_COOLDOWN * (2 ** _breaker["level"]), config.CS_BREAKER_MAX
+                )
+                _breaker["level"] = min(_breaker["level"] + 1, 4)
+                _breaker["opened_at"] = time.time()
+                _breaker["cooldown"] = float(cooldown)
+                continue_on = True
+    if was_open:
+        observe.count("cs.breaker_closed")
+        observe.event("cs.breaker_closed")
+    if continue_on:
+        observe.count("cs.breaker_open")
+        observe.event(
+            "cs.breaker_open",
+            cooldown_s=round(cooldown, 1),
+            err=_breaker["last_error"],
+        )
+    return breaker_state()
+
+
+def degraded_text() -> str:
+    """熔断窗口里给客户的话：不假装成功，也不让客户以为没人管。"""
+    return "抱歉，自动接待通道正在恢复中，你的消息已经收到并排上队，恢复后我第一时间回你。"
 
 
 def _client() -> str:
@@ -93,6 +177,8 @@ def register_ticket(audience: str, need: str, delivery_form: str = "") -> str:
     if _current_message is not None:
         extra["reply_to"] = int(_current_message["id"])
     store.append("system", "工单", f"已登记工单 {ticket_id}：{need}", **extra)
+    observe.count("ticket.created")
+    observe.event("ticket.created", ticket=ticket_id, cid=owner, audience=audience)
     return ticket_id
 
 
@@ -143,6 +229,8 @@ def answer_ticket(ticket_id: str, answer: str) -> str:
         ticket=ticket_id,
         client=_client(),
     )
+    observe.count("ticket.feedback")
+    observe.event("ticket.feedback", ticket=ticket_id, cid=_client())
     return f"补充已写回工单 {ticket_id}，已重新派给研发"
 
 
@@ -207,8 +295,10 @@ def get_agent() -> Agent:
 def handle(message: Dict[str, Any]) -> str:
     """接待一条客户消息，返回给客户的话（或 [SKIP]）。
 
-    同步函数：调用方丢进线程池，别阻塞事件循环。
+    同步函数：调用方丢线程池，别阻塞事件循环。
     """
+    if config.DRY_RUN:
+        return _dry_handle(message)
     agent = get_agent()
     brief = _ticket_brief(str(message.get("client") or ""))
     task = (
@@ -220,14 +310,30 @@ def handle(message: Dict[str, Any]) -> str:
         "如果这条消息是在回答某张 blocked 工单的问题，调用 answer_ticket 把补充写回去。"
         "如果这只是致谢或纯寒暄、且上一轮已经回应完毕，只输出 [SKIP]。"
     )
-    # swarms Agent 内部维护可变记忆，不是线程安全的，串行喂
-    with _call_lock:
-        _set_current(message)
+    # swarms Agent 内部维护可变记忆，不是线程安全的，串行喂；
+    # 抢不到锁直接报「忙」，让调度层把消息退回队列，而不是在这里干等
+    if not _call_lock.acquire(blocking=False):
+        observe.count("cs.busy")
+        raise AgentBusy("客服正在接待上一条消息")
+    with observe.span(
+        "cs.reply",
+        msg=int(message.get("id") or 0),
+        cid=str(message.get("client") or ""),
+    ) as sp:
         try:
+            _set_current(message)
             output = agent.run(task)
-            return _final_text(agent, output)
+            text = _final_text(agent, output)
+            sp["ok"] = True
+            sp["chars"] = len(text)
+            note_model_result(True)
+            return text
+        except Exception as exc:  # 失败计入熔断，但异常必须原样抛给调度层
+            note_model_result(False, f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             _set_current(None)
+            _call_lock.release()
 
 
 def _ticket_brief(client: str) -> str:
@@ -254,6 +360,8 @@ def announce(ticket: Dict[str, Any], kind: str) -> str:
     研发不发言（总纲 2.0），交付完成或需求卡住都只能写进工单，
     由客服翻译成客户听得懂的一句话。
     """
+    if config.DRY_RUN:
+        return _dry_announce(ticket, kind)
     agent = get_agent()
     if kind == "delivered":
         task = (
@@ -267,14 +375,61 @@ def announce(ticket: Dict[str, Any], kind: str) -> str:
             "请把它转化成一个客户能直接回答的具体问题，60 字内，只问一个点。\n"
             "不要调用任何工具，不要提工单号或研发内部过程。"
         )
-    with _call_lock:
-        output = agent.run(task)
-        return _final_text(agent, output)
+    # 播报和接待共用同一个 Agent：抢不到锁就退一步，下一轮再来（工单上的
+    # announced 还是 False，不会丢）
+    if not _call_lock.acquire(blocking=False):
+        observe.count("cs.busy")
+        raise AgentBusy("客服正在接待客户消息，播报推迟一轮")
+    row_id = str(ticket.get("id") or "")
+    with observe.span("cs.announce", ticket=row_id, result=kind) as sp:
+        try:
+            output = agent.run(task)
+            text = _final_text(agent, output)
+            sp["ok"] = True
+            note_model_result(True)
+            return text
+        except Exception as exc:
+            note_model_result(False, f"{type(exc).__name__}: {exc}")
+            raise
+        finally:
+            _call_lock.release()
 
 
 def is_skip(text: str) -> bool:
     """Agent 主动表示这一条不必回复。"""
     return text.lstrip().upper().startswith("[SKIP]")
+
+
+# ── 演练模式：模型不可用时，用本地规则把链路跑完 ────────────────────
+# 触发条件只有一个：BAT_DRY_RUN=1。它不冒充模型——工单、消息、播报全是真的，
+# 只有「理解客户的话」这一步被规则取代，用来在 401 / 欠费 / 断网时自证链路。
+def _dry_handle(message: Dict[str, Any]) -> str:
+    if not _call_lock.acquire(blocking=False):
+        observe.count("cs.busy")
+        raise AgentBusy("客服正在接待上一条消息")
+    try:
+        _set_current(message)
+        observe.count("cs.dry")
+        content = str(message.get("content") or "").strip()
+        rows = store.tickets(owner=_client())
+        blocked = [r for r in rows if r.get("status") == "blocked"]
+        if blocked:
+            answer_ticket(str(blocked[0].get("id")), content)
+            return f"您补充的内容已写回工单 {blocked[0].get('id')}，研发会按这版继续做。"
+        if rows:
+            return "收到，研发正在做，做好我第一时间在这里告诉您。"
+        ticket_id = register_ticket("学员", content[:80] or "待明确的需求", "")
+        return f"已登记工单 {ticket_id}，研发马上跟进，做好我在这里通知您。"
+    finally:
+        _set_current(None)
+        _call_lock.release()
+
+
+def _dry_announce(ticket: Dict[str, Any], kind: str) -> str:
+    observe.count("cs.dry")
+    if kind == "delivered":
+        return "您要的东西做好了，文件就在下面，点一下就能下载；也能先点「在线试用」看看效果。"
+    return "这里有一点需要您确认，我先问清楚再让研发继续，您方便说一下吗？"
 
 
 # swarms 在当前轮结束后会追加 ### End of Loop N / **Final Answer:** 等标记
@@ -315,6 +470,8 @@ def status() -> Dict[str, Any]:
         "agent": "FrontDesk",
         "model": config.CS_MODEL,
         "ready": agent is not None,
+        "busy": _call_lock.locked(),
+        "breaker": breaker_state(),
         "memory_turns": turns,
         "tickets": store.ticket_count(),
         "ticket_stats": store.ticket_stats(),

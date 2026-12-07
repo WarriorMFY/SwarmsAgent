@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -16,8 +17,9 @@ from bat import config
 _lock = threading.Lock()
 _messages: List[Dict[str, Any]] = []
 _loaded = False
-# 客服调用失败次数：同一条客户消息不无限重试
+# 客服调用失败次数与上次失败时间：同一条客户消息不无限重试，也不能 0.5s 撞一次
 _failures: Dict[int, int] = {}
+_failure_ts: Dict[int, float] = {}
 
 
 def _now() -> str:
@@ -83,13 +85,24 @@ def append(role: str, author: str, content: str, **extra: Any) -> Dict[str, Any]
         msg.update(extra)
         _messages.append(msg)
         line = json.dumps(msg, ensure_ascii=False)
-    with open(config.MESSAGES_FILE, "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+        # 落盘也在锁里：否则两个线程可能把两行交错写进文件，
+        # 重启后读回来的 id 顺序就和内存不一致了
+        try:
+            with open(config.MESSAGES_FILE, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            # 写不进去就当没这条：宁可丢一条，也不能内存有、磁盘无
+            _messages.pop()
+            raise
     return dict(msg)
 
 
 def pending_user_messages() -> List[Dict[str, Any]]:
-    """还没被任何回复认领的客户消息（按时间先后）。"""
+    """还没被任何回复认领的客户消息（按时间先后）。
+
+    hidden 的客户消息（探针、开关测试）不进队列：它们只是验证 HTTP 层，
+    不应该去烧模型、也不应该在客户帖子里留下痕迹。
+    """
     messages = all_messages()
     handled = {
         int(m["reply_to"])
@@ -99,7 +112,9 @@ def pending_user_messages() -> List[Dict[str, Any]]:
     return [
         m
         for m in messages
-        if m.get("role") == "user" and int(m["id"]) not in handled
+        if m.get("role") == "user"
+        and not m.get("hidden")
+        and int(m["id"]) not in handled
     ]
 
 
@@ -107,7 +122,35 @@ def note_failure(message_id: int) -> int:
     """记一次失败，返回累计次数。"""
     with _lock:
         _failures[message_id] = _failures.get(message_id, 0) + 1
+        _failure_ts[message_id] = time.time()
         return _failures[message_id]
+
+
+def retry_wait(message_id: int) -> float:
+    """还差多少秒才能重试这条消息；0 表示现在就能试。
+
+    没有退避时，模型持续报错会让队列每 0.5s 撞一次同一条消息，
+    既烧钱又把日志刷成一片——退避按失败次数翻倍。
+    """
+    with _lock:
+        count = _failures.get(message_id, 0)
+        last = _failure_ts.get(message_id, 0.0)
+    if not count:
+        return 0.0
+    delay = config.CS_RETRY_BACKOFF * (2 ** max(0, count - 1))
+    return max(0.0, last + delay - time.time())
+
+
+def fail_count(message_id: int) -> int:
+    with _lock:
+        return _failures.get(message_id, 0)
+
+
+def clear_failure(message_id: int) -> None:
+    """这条消息已经处理完了：清掉失败计数，别让它泄露到下一轮。"""
+    with _lock:
+        _failures.pop(message_id, None)
+        _failure_ts.pop(message_id, None)
 
 
 def deliverable_names(owner: Optional[str] = None) -> List[str]:
@@ -295,6 +338,37 @@ def add_feedback(ticket_id: str, owner: str, answer: str) -> Optional[Dict[str, 
 
 def ticket_count() -> int:
     return len(_tickets())
+
+
+def recover_in_progress(max_age: Optional[float] = None, reason: str = "") -> List[str]:
+    """把停在 in_progress 的工单退回 accepted。
+
+    claim 一旦把状态写成 in_progress，研发进程如果被强杀（断电、Ctrl-C、模型挂死），
+    这张单就再也没人捡——因为调度只扫 accepted。这是链路上最容易漏的死角，
+    所以启动时全量回收（max_age=None），运行中定期只收超龄的。
+    """
+    limit = 0.0 if max_age is None else max_age  # None = 全部回收（启动时用）
+    now = datetime.now()
+    recovered: List[str] = []
+    with _lock:
+        rows = _tickets()
+        for row in rows:
+            if row.get("status") != "in_progress":
+                continue
+            age = limit
+            try:
+                age = (now - datetime.fromisoformat(str(row.get("updated") or row.get("ts")))).total_seconds()
+            except (TypeError, ValueError):
+                pass  # 时间戳解析不了：当成超龄，总比永远挂着好
+            if age < limit:
+                continue
+            row["status"] = "accepted"
+            row["comment"] = reason or f"上一轮构建中断（{int(age)}s 无更新），已自动重新排队"
+            row["updated"] = _now()
+            recovered.append(str(row.get("id")))
+        if recovered:
+            _write_tickets(rows)
+    return recovered
 
 
 def resolve_deliverable(name: str) -> Optional[Any]:

@@ -215,6 +215,8 @@
   let lastId = 0;
   let timer = null;
   let busy = false;
+  // 熔断开着：模型侧不可用，客户看到的不该是「客服在线」而是实情
+  let degraded = false;
   let online = false;
   let emptyEl = null;
 
@@ -256,9 +258,11 @@
   });
 
   function setStatus() {
-    dot.className = 'dot' + (online ? (busy ? ' busy' : ' on') : '');
+    dot.className = 'dot' + (online ? (busy || degraded ? ' busy' : ' on') : '');
     statusText.textContent = !online
       ? '连接断开，重试中…'
+      : degraded
+      ? '自动接待维护中，消息会排队'
       : busy ? '前台客服正在回复…' : '客服在线';
   }
 
@@ -365,11 +369,13 @@
         if (m.id > lastId) lastId = m.id;
       });
       busy = (data.pending || 0) > 0;
+      degraded = !!(data.agent && data.agent.breaker && data.agent.breaker.open);
       if (msgs.length) scrollDown();
       setStatus();
     } catch (err) {
       online = false;
       busy = false;
+      degraded = false;
       setStatus();
     }
     timer = setTimeout(tick, 1000);

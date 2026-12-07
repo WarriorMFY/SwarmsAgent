@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import threading
 import time
@@ -21,8 +22,8 @@ from typing import Any, Dict, List, Optional
 
 from swarms import Agent
 
-from bat import config, desk
-from bat.agent_io import clean_text, turn_finished
+from bat import config, desk, observe
+from bat.agent_io import AgentBusy, clean_text, turn_finished
 from bat.quiet import silence
 
 SYSTEM_PROMPT = (
@@ -83,6 +84,9 @@ def write_file(path: str, content: str) -> str:
     result = desk.write_file(_ticket_id(), path, content)
     ok = not str(result).startswith("写不了")
     _record("write_file", ok, path=str(path), chars=len(str(content or "")), result=result)
+    if not ok:
+        observe.count("dev.write_reject")
+        observe.event("dev.write_reject", ticket=_ticket_id(), path=str(path), reason=str(result)[:120])
     return result
 
 
@@ -125,6 +129,13 @@ def finish_ticket(ticket_id: str, summary: str) -> str:
         delivery=row.get("delivery"),
         files=desk.package_files(ticket_id),
     )
+    observe.count("dev.delivered")
+    observe.event(
+        "dev.delivered",
+        ticket=ticket_id,
+        delivery=row.get("delivery"),
+        files=len(desk.package_files(ticket_id)),
+    )
     return (
         f"工单 {ticket_id} 已交付，产品包 {row.get('delivery')}"
         f"（共 {len(desk.package_files(ticket_id))} 个文件）"
@@ -147,6 +158,8 @@ def block_ticket(ticket_id: str, reason: str) -> str:
     if row is None:
         return f"工单 {ticket_id} 不存在，未更新"
     _record("block_ticket", True, ticket=ticket_id, reason=reason)
+    observe.count("dev.blocked")
+    observe.event("dev.blocked", ticket=ticket_id, reason=str(reason)[:120])
     return f"工单 {ticket_id} 已标记 blocked"
 
 
@@ -183,7 +196,6 @@ def work(ticket: Dict[str, Any]) -> str:
     本函数不负责抢单，也不负责失败重试。
     """
     global _current_ticket, _trace
-    agent = get_agent()
     ticket_id = str(ticket.get("id") or "")
     feedback = [str(x) for x in (ticket.get("feedback") or []) if str(x).strip()]
     extra = ""
@@ -209,14 +221,26 @@ def work(ticket: Dict[str, Any]) -> str:
         "记得是能直接打开就用的网页，不是文档；细节没定就按常见做法先做一版，"
         "只有核心目标都无法判断时才 block_ticket。"
     )
+    # 演练模式：不碰模型，直接走「写文件 → 打包」的工具链
+    if config.DRY_RUN:
+        return _dry_build(ticket_id, ticket, feedback)
+
+    agent = get_agent()
+    # 一个 Agent 实例一次只能跑一张单；抢不到锁就报忙，让调度层把工单退回队列。
+    # 这一步比 _current_ticket 早：忙的时候不能动模块级状态，否则工具会写到错单上。
+    if not _call_lock.acquire(blocking=False):
+        observe.count("dev.busy")
+        raise AgentBusy("研发正在构建上一张工单")
     _current_ticket = ticket_id
     _trace = []
     started = _now()
     began = time.time()
     output = ""
     try:
-        with _call_lock:
+        with observe.span("dev.build", ticket=ticket_id, rework=bool(feedback)) as sp:
             output = agent.run(task)
+            sp["ok"] = True
+            sp["files"] = len(desk.package_files(ticket_id))
             return clean_text(output) if isinstance(output, str) else ""
     finally:
         # 凭据必须与交付同时落盘：就算抛异常，也要留下「这一轮倒底跑了什么」
@@ -228,6 +252,57 @@ def work(ticket: Dict[str, Any]) -> str:
             output=output if isinstance(output, str) else "",
         )
         _current_ticket = ""
+        _call_lock.release()
+
+
+def _dry_build(ticket_id: str, ticket: Dict[str, Any], feedback: List[str]) -> str:
+    """演练模式的产品包：真的写文件、真的打包，只是内容由模板生成。
+
+    价值不在这个网页本身，而在于能让 write_file → zip → 播报 → 卡片
+    这一段在模型不可用时被完整验证（401 当天就是靠它把链路跑完的）。
+    """
+    global _current_ticket, _trace
+    if not _call_lock.acquire(blocking=False):
+        observe.count("dev.busy")
+        raise AgentBusy("研发正在构建上一张工单")
+    _current_ticket = ticket_id
+    _trace = []
+    started = _now()
+    began = time.time()
+    output = ""
+    try:
+        with observe.span(
+            "dev.build", ticket=ticket_id, rework=bool(feedback), dry=True
+        ) as sp:
+            need = html_lib.escape(str(ticket.get("need") or "产品包"))
+            page = (
+                '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1">'
+                f"<title>{need}</title></head>"
+                '<body style="margin:0;font-family:system-ui,sans-serif;padding:24px;line-height:1.7">'
+                '<h1 style="font-size:20px">产品包已就绪</h1>'
+                f"<p>工单：{html_lib.escape(ticket_id)}</p>"
+                f"<p>需求：{need}</p>"
+                "<p>这是演练模式（BAT_DRY_RUN=1）生成的最小入口，"
+                "用来验证「写文件 → 打包 → 播报 → 下载」整条链路；"
+                "关掉演练模式后，同样的链路由模型真正实现需求。</p>"
+                "</body></html>"
+            )
+            write_file("index.html", page)
+            output = finish_ticket(ticket_id, "演练模式：最小产品包")
+            sp["ok"] = True
+            sp["files"] = len(desk.package_files(ticket_id))
+            return output
+    finally:
+        _write_build(
+            ticket_id=ticket_id,
+            started=started,
+            began=began,
+            feedback=feedback,
+            output=output,
+        )
+        _current_ticket = ""
+        _call_lock.release()
 
 
 def _write_build(
@@ -272,5 +347,6 @@ def status() -> Dict[str, Any]:
         "dev_agent": "Dev",
         "dev_model": config.DEV_MODEL,
         "dev_ready": agent is not None,
+        "dev_busy": _call_lock.locked(),
         "dev_memory_turns": turns,
     }
