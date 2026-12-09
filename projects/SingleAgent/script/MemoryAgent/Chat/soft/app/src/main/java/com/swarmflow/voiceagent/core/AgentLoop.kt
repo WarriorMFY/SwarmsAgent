@@ -1,13 +1,19 @@
 package com.swarmflow.voiceagent.core
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import com.swarmflow.voiceagent.BuildConfig
+import com.swarmflow.voiceagent.data.AgentPrompt
 import com.swarmflow.voiceagent.data.AgentSettings
 import com.swarmflow.voiceagent.data.SettingsStore
 import com.swarmflow.voiceagent.llm.LlmClient
-import com.swarmflow.voiceagent.memory.MemoryStore
+import com.swarmflow.voiceagent.memory.MemoryBackend
+import com.swarmflow.voiceagent.memory.MemoryBackends
+import com.swarmflow.voiceagent.memory.MemoryMode
+import com.swarmflow.voiceagent.memory.MemoryModeStore
 import com.swarmflow.voiceagent.voice.Sanitizer
+import com.swarmflow.voiceagent.voice.SherpaStt
 import com.swarmflow.voiceagent.voice.SpeechInput
 import com.swarmflow.voiceagent.voice.Speaker
 import com.swarmflow.voiceagent.voice.SpeechText
@@ -33,6 +39,18 @@ import java.io.File
 
 enum class AgentState { IDLE, LISTENING, THINKING, SPEAKING, ERROR }
 
+/** 打字聊天的一条消息；role 与 LLM 一致（user / assistant）。 */
+data class ChatMessage(val role: String, val text: String)
+
+/** 打字界面状态：[streaming] 是正在流式接收的回答，空串表示没有在收。 */
+data class ChatUi(
+    val messages: List<ChatMessage> = emptyList(),
+    val streaming: String = "",
+    val busy: Boolean = false,
+    /** memory.md 的出厂设定正文，作为列表头部展示（和对话一样都是记忆内容）。 */
+    val preamble: String = "",
+)
+
 data class AgentUi(
     val state: AgentState = AgentState.IDLE,
     val status: String = "点开始，然后直接说话",
@@ -52,7 +70,18 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val settingsStore = SettingsStore(app)
-    private val memory = MemoryStore(File(app.filesDir, "agent"))
+
+    /** 记忆模式的持久化开关（独立 SharedPreferences，不碰 AgentSettings）。 */
+    private val modeStore = MemoryModeStore(app)
+    private val _memoryMode = MutableStateFlow(modeStore.load())
+
+    /** 当前记忆模式：严格版 = memory.md 全量注入，窗口版 = 原实现。 */
+    val memoryMode: StateFlow<MemoryMode> = _memoryMode.asStateFlow()
+
+    private val memoryDir = File(app.filesDir, "agent")
+
+    /** 记忆后端可切换，注入/落盘/压缩都走同一套 [MemoryBackend] 接口。 */
+    private var memory: MemoryBackend = MemoryBackends.create(_memoryMode.value, memoryDir)
     private val llm = LlmClient { settingsStore.value }
     private val systemTts = Tts(app)
     private val vitsTts = VitsTts(app)
@@ -64,12 +93,17 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     private val tts: Speaker = if (vitsTts.isModelReady()) vitsTts else systemTts
     private val systemStt = Stt(app)
     private val voskStt = VoskStt(app)
+    private val sherpaStt = SherpaStt(app)
 
     /**
-     * 优先用端内离线识别：系统的 SpeechRecognizer 在国内网络下连不上 Google，
-     * 国产 ROM 上也未必提供，靠不住。模型没装才退回系统那条路。
+     * 识别引擎三选一：优先端内流式 Paraformer，其次旧的 Vosk（模型还在就当兜底），
+     * 都没有才退回系统 SpeechRecognizer。换引擎不影响状态机——[SpeechInput] 就四个回调。
      */
-    private val stt: SpeechInput = if (voskStt.isModelReady()) voskStt else systemStt
+    private val stt: SpeechInput = when {
+        sherpaStt.isModelReady() -> sherpaStt
+        voskStt.isModelReady() -> voskStt
+        else -> systemStt
+    }
     private val speech = SpeechText()
 
     private val _ui = MutableStateFlow(AgentUi())
@@ -77,6 +111,15 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
     private val _settings = MutableStateFlow(settingsStore.value)
     val settings: StateFlow<AgentSettings> = _settings.asStateFlow()
+
+    /** 记忆占用字节（严格模式 = memory.md 真实大小），左上角用量条用。 */
+    private val _memoryBytes = MutableStateFlow(0L)
+    val memoryBytes: StateFlow<Long> = _memoryBytes.asStateFlow()
+
+    /** 打字聊天状态：与语音共用同一份记忆，但 UI 是独立的。 */
+    private val _chat = MutableStateFlow(ChatUi())
+    val chat: StateFlow<ChatUi> = _chat.asStateFlow()
+    private var chatJob: Job? = null
 
     private var running = false
     private var turnJob: Job? = null
@@ -109,15 +152,22 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         }
         tts.init()
         applySpeech()
+        _memoryBytes.value = runCatching { memory.sizeBytes() }.getOrDefault(0L)
+        refreshChatHistory()
 
         stt.listener = object : SpeechInput.Listener {
             override fun onPartial(text: String) {
                 if (_ui.value.state == AgentState.LISTENING) {
+                    // 打日志是为了调麦时能看出“到底采到声音没有”，UI 上也同步显示
+                    Log.i(TAG, "partial: $text")
                     _ui.update { it.copy(heard = text.trim()) }
                 }
             }
 
-            override fun onFinal(text: String) = onUserSaid(text)
+            override fun onFinal(text: String) {
+                Log.i(TAG, "final: $text")
+                onUserSaid(text)
+            }
 
             override fun onErrorHint(hint: String) {
                 if (running) _ui.update { it.copy(status = hint) }
@@ -128,6 +178,9 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     }
 
     fun hasMicPermission(): Boolean = stt.hasPermission()
+
+    /** 播报引擎支持几种音色；MeloTTS 是单说话人，设置页据此隐藏音色按钮。 */
+    val voiceCount: Int get() = tts.voiceCount
 
     fun isKeyEncrypted(): Boolean = settingsStore.isEncrypted
 
@@ -171,6 +224,115 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         applySpeech()
         if (!running && _ui.value.status.startsWith("请先在右上角设置里填入")) {
             _ui.update { it.copy(status = "点开始，然后直接说话") }
+        }
+    }
+
+    /**
+     * 切换记忆实现：严格版（memory.md 全量注入、不压缩）↔ 窗口版（原实现）。
+     *
+     * 两个后端共用 filesDir/agent 目录，切回来时各自的记忆都还在；对话进行中切换会先暂停。
+     */
+    fun setMemoryMode(mode: MemoryMode) {
+        if (running) pause()
+        modeStore.save(mode)
+        _memoryMode.value = mode
+        memory = MemoryBackends.create(mode, memoryDir)
+        _memoryBytes.value = runCatching { memory.sizeBytes() }.getOrDefault(0L)
+        refreshChatHistory()
+        _ui.update { it.copy(status = "记忆模式：" + mode.label) }
+    }
+
+    /** 一行记忆状态（内容/字节数/窗口条数），供设置页或调试查看。 */
+    fun memoryState(): String = memory.describe()
+
+    /**
+     * 刷新文字聊天的历史。
+     *
+     * 打字界面进来时调一次：语音轮次也会写进同一份记忆，所以这里永远是
+     * 语音和打字合并后的完整对话。
+     */
+    fun refreshChatHistory() {
+        scope.launch { loadChatHistory() }
+    }
+
+    /**
+     * 同上，但可挂起：打字界面进来时先等历史加载完再渲染列表，
+     * 否则会先画出顶部再滑到底，切换那一下很闪。
+     */
+    suspend fun loadChatHistory() {
+        val snapshot = withContext(Dispatchers.IO) {
+            runCatching { memory.preamble() to memory.history() }
+                .getOrDefault("" to emptyList())
+        }
+        _chat.update {
+            it.copy(
+                preamble = snapshot.first,
+                messages = snapshot.second.map { t -> ChatMessage(t.role, t.text) },
+            )
+        }
+    }
+
+    /**
+     * 打字模式：只走「输入 → LLM → 输出」，不经过识别和播报。
+     *
+     * 记忆与语音共用：这里落盘的内容下一轮语音也能看到，反之亦然。
+     */
+    fun sendText(text: String) {
+        val content = text.trim()
+        if (content.isEmpty() || _chat.value.busy) return
+        if (!settingsStore.value.isReady) {
+            _ui.update { it.copy(status = "请先在右上角设置里填入 API Key") }
+            return
+        }
+        _chat.update {
+            it.copy(
+                messages = it.messages + ChatMessage("user", content),
+                streaming = "",
+                busy = true,
+            )
+        }
+        chatJob?.cancel()
+        chatJob = scope.launch {
+            try {
+                val payload = withContext(Dispatchers.IO) { memory.payload() }
+                // 打字通道的要求单独追加：允许正常长度，但仍然纯文本
+                val system = payload.system?.let { it + "\n\n" + AgentPrompt.TEXT_SUFFIX }
+                val reply = system?.let { llm.streamWithSystem(it, content) }
+                    ?: llm.stream(payload.turns, payload.summary, content, AgentPrompt.TEXT_SUFFIX)
+                val buffer = StringBuilder()
+                reply.collect { delta ->
+                    buffer.append(delta)
+                    _chat.update { it.copy(streaming = buffer.toString()) }
+                }
+                val answer = buffer.toString().trim()
+                if (answer.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        memory.append("user", content)
+                        memory.append("assistant", answer)
+                        _memoryBytes.value = memory.sizeBytes()
+                    }
+                }
+                _chat.update {
+                    it.copy(
+                        messages = it.messages + ChatMessage("assistant", answer),
+                        streaming = "",
+                        busy = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _chat.update {
+                    it.copy(
+                        streaming = "",
+                        busy = false,
+                        messages = it.messages + ChatMessage(
+                            "assistant",
+                            "（连接失败：${e.message ?: "未知错误"}）",
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -230,14 +392,21 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
      */
     fun debugListen(wav: File) {
         if (!BuildConfig.DEBUG) return
-        if (!settingsStore.value.isReady) {
-            _ui.update { it.copy(state = AgentState.IDLE, status = "请先在右上角设置里填入 API Key") }
-            return
-        }
+        // 识别本身不需要 Key：没填 Key 时也应该先把音频转成文字，
+        // 后面的 LLM 调用会按正常路径报错，正好只验证识别这一段
         running = true
         _ui.update { it.copy(state = AgentState.LISTENING, status = "正在识别音频…", heard = "") }
         scope.launch {
-            val result = withContext(Dispatchers.IO) { runCatching { voskStt.transcribeWav(wav) } }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    // 跟真麦克风用同一个引擎，否则调试结果和线上不是一回事
+                    when (val engine = stt) {
+                        is SherpaStt -> engine.transcribeWav(wav)
+                        is VoskStt -> engine.transcribeWav(wav)
+                        else -> throw IllegalStateException("当前识别引擎不支持离线音频")
+                    }
+                }
+            }
             val error = result.exceptionOrNull()
             if (error != null) {
                 failLoop(error.message ?: "识别失败", retry = false)
@@ -314,9 +483,13 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
         turnJob = scope.launch {
             try {
-                val turns = withContext(Dispatchers.IO) { memory.recent() }
-                val summary = withContext(Dispatchers.IO) { memory.summary() }
-                llm.stream(turns, summary, text).collect { delta ->
+                // 注入什么由后端决定：严格版把 memory.md 全文当 system；窗口版给摘要 + 最近若干条
+                val payload = withContext(Dispatchers.IO) { memory.payload() }
+                // 语音通道的格式/长度要求单独追加，不写进记忆文件
+                val system = payload.system?.let { it + "\n\n" + AgentPrompt.VOICE_SUFFIX }
+                val reply = system?.let { llm.streamWithSystem(it, text) }
+                    ?: llm.stream(payload.turns, payload.summary, text, AgentPrompt.VOICE_SUFFIX)
+                reply.collect { delta ->
                     answerBuffer.append(delta)
                     _ui.update { it.copy(answer = Sanitizer.display(answerBuffer.toString())) }
 
@@ -335,6 +508,8 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.IO) {
                         memory.append("user", text)
                         memory.append("assistant", answer)
+                        // 刷得晚一点没关系，但必须在一轮落盘后，否则用量条会慢一拍
+                        _memoryBytes.value = memory.sizeBytes()
                     }
                 }
                 _ui.update { it.copy(answer = answer) }
@@ -380,24 +555,14 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 压缩交给当前后端：严格版是空实现（不压缩），窗口版才是原来的摘要逻辑。 */
     private suspend fun maybeSummarize() {
         if (summaryJob?.isActive == true) return
-        if (!withContext(Dispatchers.IO) { memory.shouldSummarize() }) return
         summaryJob = scope.launch {
-            val older = withContext(Dispatchers.IO) { memory.peekOldTurns() }
-            if (older.isEmpty()) return@launch
-            val transcript = older.joinToString("\n") { turn ->
-                (if (turn.role == "user") "用户：" else "助手：") + turn.text
-            }
-            val previous = withContext(Dispatchers.IO) { memory.summary() }
-            val merged = listOf(previous, transcript)
-                .filter { it.isNotBlank() }
-                .joinToString("\n")
-            val newSummary = runCatching { llm.complete(SUMMARY_SYSTEM, merged, 220) }.getOrNull()
-            // 摘要失败就不提交，原文原样保留，下一轮继续尝试
-            if (!newSummary.isNullOrBlank()) {
-                withContext(Dispatchers.IO) { memory.commitSummary(newSummary) }
-            }
+            memory.compactIfNeeded(
+                complete = { system, user, maxTokens -> llm.complete(system, user, maxTokens) },
+                summarySystem = SUMMARY_SYSTEM,
+            )
         }
     }
 
@@ -410,12 +575,13 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     }
 
     private companion object {
+        const val TAG = "AgentLoop"
         const val RETRY_DELAY_MS = 2000L
         const val TEXT_ONLY_DWELL_MS = 1500L
         const val MAX_SPOKEN_SENTENCES = 6
 
         /** 试听用的句子：长度适中，话头话尾都有，能听出语气和尾音。 */
-        const val PREVIEW_TEXT = "你好，我是你的语音助手，有什么可以帮你？"
+        const val PREVIEW_TEXT = "你好，我是你的聊天助手，有什么可以帮你？"
 
         val SUMMARY_SYSTEM = """
             你在压缩一段语音对话的记忆。

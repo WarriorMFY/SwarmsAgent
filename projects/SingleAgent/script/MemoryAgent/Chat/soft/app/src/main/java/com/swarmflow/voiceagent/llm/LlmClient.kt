@@ -1,5 +1,6 @@
 package com.swarmflow.voiceagent.llm
 
+import com.swarmflow.voiceagent.data.AgentPrompt
 import com.swarmflow.voiceagent.data.AgentSettings
 import com.swarmflow.voiceagent.memory.ChatTurn
 import kotlinx.coroutines.Dispatchers
@@ -39,13 +40,68 @@ class LlmClient(private val settingsProvider: () -> AgentSettings) {
         turns: List<ChatTurn>,
         summary: String,
         userText: String,
+        suffix: String = "",
     ): Flow<String> = flow {
         val settings = settingsProvider()
         if (settings.apiKey.isBlank()) throw LlmException("请先在设置里填入 API Key")
 
-        val call = http.newCall(buildRequest(settings, turns, summary, userText, stream = true))
+        val call = http.newCall(buildRequest(settings, turns, summary, userText, stream = true, suffix = suffix))
         val job = currentCoroutineContext()[Job]
         val handle = job?.invokeOnCompletion { call.cancel() }
+        try {
+            val response = withContext(Dispatchers.IO) { call.execute() }
+            response.use { resp ->
+                if (!resp.isSuccessful) throw LlmException(httpMessage(resp.code))
+                val source = resp.body?.source() ?: throw LlmException("模型没有返回内容")
+                while (true) {
+                    val line = source.readUtf8Line() ?: break
+                    currentCoroutineContext().ensureActive()
+                    if (!line.startsWith("data:")) continue
+                    val payload = line.removePrefix("data:").trim()
+                    if (payload.isEmpty()) continue
+                    if (payload == "[DONE]") break
+                    val delta = contentOf(payload)
+                    if (delta.isNotEmpty()) emit(delta)
+                }
+            }
+        } finally {
+            handle?.dispose()
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /**
+     * 严格版记忆专用：system 由调用方给定（整份 memory.md），这里不再拼接任何固定提示词。
+     *
+     * messages 只有 system + user 两条：历史全部在 system 里，随记忆文件一起增长。
+     * 解析逻辑与 [stream] 保持一致，但没有复用 [buildRequest]/[stream] 的方法体——
+     * 原实现（人设 + 摘要 + 窗口）保持原样，两条路径互不影响。
+     */
+    fun streamWithSystem(system: String, userText: String): Flow<String> = flow {
+        val settings = settingsProvider()
+        if (settings.apiKey.isBlank()) throw LlmException("请先在设置里填入 API Key")
+
+        val body = JSONObject().apply {
+            put("model", settings.model)
+            put("stream", true)
+            put("temperature", 0.6)
+            put("max_tokens", MAX_ANSWER_TOKENS)
+            put(
+                "messages", JSONArray().apply {
+                    put(JSONObject().put("role", "system").put("content", system))
+                    put(JSONObject().put("role", "user").put("content", userText))
+                }
+            )
+        }.toString().toRequestBody(JSON)
+
+        val request = Request.Builder()
+            .url(endpoint(settings.baseUrl))
+            .header("Authorization", "Bearer ${settings.apiKey}")
+            .header("Accept", "text/event-stream")
+            .post(body)
+            .build()
+
+        val call = http.newCall(request)
+        val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
         try {
             val response = withContext(Dispatchers.IO) { call.execute() }
             response.use { resp ->
@@ -115,9 +171,10 @@ class LlmClient(private val settingsProvider: () -> AgentSettings) {
         summary: String,
         userText: String,
         stream: Boolean,
+        suffix: String = "",
     ): Request {
         val messages = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", systemPrompt(summary)))
+            put(JSONObject().put("role", "system").put("content", systemPrompt(summary, suffix)))
             turns.forEach { turn ->
                 put(JSONObject().put("role", turn.role).put("content", turn.text))
             }
@@ -139,8 +196,15 @@ class LlmClient(private val settingsProvider: () -> AgentSettings) {
             .build()
     }
 
-    private fun systemPrompt(summary: String): String =
-        if (summary.isBlank()) SYSTEM_PROMPT else "$SYSTEM_PROMPT\n\n已知的用户信息与更早的对话摘要：\n$summary"
+    /** 通用人设 + 摘要 + 通道后缀；后缀由语音/打字两条路径各自传入。 */
+    private fun systemPrompt(summary: String, suffix: String = ""): String {
+        val parts = buildList {
+            add(SYSTEM_PROMPT)
+            if (summary.isNotBlank()) add("已知的用户信息与更早的对话摘要：\n$summary")
+            if (suffix.isNotBlank()) add(suffix)
+        }
+        return parts.joinToString("\n\n")
+    }
 
     private fun endpoint(baseUrl: String): String {
         val base = baseUrl.trim().trimEnd('/')
@@ -170,13 +234,7 @@ class LlmClient(private val settingsProvider: () -> AgentSettings) {
         val JSON = "application/json; charset=utf-8".toMediaType()
         const val MAX_ANSWER_TOKENS = 600
 
-        val SYSTEM_PROMPT = """
-            你是「语音助手」，正在和用户打电话一样地对话。
-            硬性要求：
-            1. 只输出要念出来的口语内容：不要 Markdown，不要表情符号，不要列表符号，不要表格，不要代码块，不要括号补充。
-            2. 每次回答一到三句，每句不超过四十个字；先给结论，用户想听细节再展开。
-            3. 去掉"好的""作为AI"这类客套话。
-            4. 信息不足时只用一句反问确认，不要猜。
-        """.trimIndent()
+        /** 通用人设：和严格模式下写进 memory.md 的“出厂设定”是同一个常量。 */
+        val SYSTEM_PROMPT = AgentPrompt.BASE
     }
 }

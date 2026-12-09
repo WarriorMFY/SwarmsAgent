@@ -45,6 +45,7 @@ import com.swarmflow.voiceagent.voice.VoicePreset
 fun SettingsSheet(
     initial: AgentSettings,
     encrypted: Boolean,
+    voiceCount: Int,
     onDismiss: () -> Unit,
     onPreview: (AgentSettings) -> Unit,
     onSave: (AgentSettings) -> Unit,
@@ -144,6 +145,7 @@ fun SettingsSheet(
             Spacer(Modifier.height(12.dp))
             VoicePicker(
                 selected = voice,
+                voices = VoicePreset.entries.take(voiceCount.coerceIn(0, VoicePreset.entries.size)),
                 onSelect = { voice = it },
                 onPreview = { onPreview(collect()) },
             )
@@ -163,42 +165,44 @@ fun SettingsSheet(
 }
 
 /**
- * 人声更换：5 个横着排的选项 + 右边一个试听。
+ * 人声区域：模型支持多个音色时给一排选项，只有一个时只留试听。
  *
- * 音色差异是从 174 个说话人的实测音高里挑出来的（见 [VoicePreset]），
- * 不是随便取的 id，所以只给这 5 个，不暴露原始编号。
+ * MeloTTS 是单说话人模型（voiceCount = 1），继续摆 5 个按钮会让人觉得点了没反应。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VoicePicker(
     selected: VoicePreset,
+    voices: List<VoicePreset>,
     onSelect: (VoicePreset) -> Unit,
     onPreview: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
-            text = "人声更换",
+            text = if (voices.size > 1) "人声更换" else "人声试听",
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),
         )
         TextButton(onClick = onPreview) { Text("试听") }
     }
-    Text(
-        text = selected.hint,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    Spacer(Modifier.height(8.dp))
-    FlowRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        VoicePreset.entries.forEach { preset ->
-            FilterChip(
-                selected = preset == selected,
-                onClick = { onSelect(preset) },
-                label = { Text(preset.label) },
-            )
+    if (voices.size > 1) {
+        Text(
+            text = selected.hint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            voices.forEach { preset ->
+                FilterChip(
+                    selected = preset == selected,
+                    onClick = { onSelect(preset) },
+                    label = { Text(preset.label) },
+                )
+            }
         }
     }
 }

@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FF102A43</color>
+    <!-- 图标底色：森林绿 -->
+    <color name="ic_launcher_background">#FF5F7F4A</color>
+    <!-- 启动窗口底色：米色纸感，和 Compose 的 surface 保持一致 -->
+    <color name="app_background">#FFF8F5EC</color>
 </resources>

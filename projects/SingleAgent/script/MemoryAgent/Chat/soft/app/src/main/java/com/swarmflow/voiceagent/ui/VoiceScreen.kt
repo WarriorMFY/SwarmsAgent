@@ -11,6 +11,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,13 +20,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -37,7 +33,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,14 +46,14 @@ import com.swarmflow.voiceagent.core.AgentLoop
 import com.swarmflow.voiceagent.core.AgentState
 
 /**
- * 主界面：一个按钮 + 一行状态 + 最多四行回显。
- * 纯语音零视觉反馈会让人以为卡死，所以保留最小文字回显，其余一概不放。
+ * 语音交互的内容区：一个按钮 + 一行状态 + 最多四行回显。
+ *
+ * 记忆用量和设置已经上提到 AppTopBar，**这里的顶部不随页面变化**；
+ * 本页只负责手势（向右拖 = 切到打字）和中间的内容。
  */
 @Composable
-fun VoiceScreen(loop: AgentLoop) {
+fun VoiceScreen(loop: AgentLoop, onOpenChat: () -> Unit = {}) {
     val ui by loop.ui.collectAsStateWithLifecycle()
-    val settings by loop.settings.collectAsStateWithLifecycle()
-    var showSettings by remember { mutableStateOf(false) }
 
     val micPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -62,10 +61,36 @@ fun VoiceScreen(loop: AgentLoop) {
         if (granted) loop.start() else loop.reportPermissionDenied()
     }
 
+    // 主区域中间二分之一：从左往右拖，切到文字聊天
+    var dragX by remember { mutableStateOf(0f) }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .safeDrawingPadding()
+            // 米色 → 淡绿的轻微渐变，像纸张受光
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFFF8F5EC), Color(0xFFEDEFE0)),
+                )
+            )
+            .pointerInput(onOpenChat) {
+                var allowed = false
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        val quarter = size.height / 4f
+                        allowed = offset.y in quarter..(size.height - quarter)
+                        dragX = 0f
+                    },
+                    onHorizontalDrag = { _, amount ->
+                        if (allowed) dragX += amount
+                    },
+                    onDragEnd = {
+                        // 拖过屏宽 22% 才算数，避免误触
+                        if (allowed && dragX > size.width * 0.22f) onOpenChat()
+                        dragX = 0f
+                    },
+                    onDragCancel = { dragX = 0f },
+                )
+            }
     ) {
         Column(
             modifier = Modifier
@@ -129,34 +154,6 @@ fun VoiceScreen(loop: AgentLoop) {
             }
         }
 
-        if (ui.state == AgentState.IDLE) {
-            IconButton(
-                onClick = { showSettings = true },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = "设置",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-
-    if (showSettings) {
-        SettingsSheet(
-            initial = settings,
-            encrypted = loop.isKeyEncrypted(),
-            onDismiss = { showSettings = false },
-            // 试听只推给引擎，不落盘；用户真选了再点保存
-            onPreview = { loop.previewVoice(it) },
-            onSave = {
-                loop.updateSettings(it)
-                showSettings = false
-            },
-        )
     }
 }
 
@@ -167,9 +164,10 @@ private fun StartPauseButton(state: AgentState, onClick: () -> Unit) {
     val target = when (state) {
         AgentState.IDLE -> MaterialTheme.colorScheme.primary
         AgentState.ERROR -> MaterialTheme.colorScheme.error
-        AgentState.LISTENING -> Color(0xFF2E7D32)
-        AgentState.THINKING -> Color(0xFFF9A825)
-        AgentState.SPEAKING -> Color(0xFF1565C0)
+        // 状态色也统一到森林系：听=活绿、想=暖橙、说=深绿
+        AgentState.LISTENING -> Color(0xFF4C7A3E)
+        AgentState.THINKING -> Color(0xFFC08A2E)
+        AgentState.SPEAKING -> Color(0xFF35502A)
     }
     val color by animateColorAsState(targetValue = target, label = "buttonColor")
 
@@ -184,6 +182,8 @@ private fun StartPauseButton(state: AgentState, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(160.dp)
+            // 柔和投影，让圆按钮从纸面上“浮”起来一点
+            .shadow(12.dp, CircleShape)
             .scale(scale)
             .clip(CircleShape)
             .background(color)
@@ -197,3 +197,5 @@ private fun StartPauseButton(state: AgentState, onClick: () -> Unit) {
         )
     }
 }
+
+
