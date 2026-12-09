@@ -69,6 +69,11 @@ class Tts(private val context: Context) : Speaker {
         runCatching { engine?.setSpeechRate(rate) }
     }
 
+    /** 系统 TTS 的音色由 ROM 语音包决定，这里没有可切换的项。 */
+    override val voiceCount: Int get() = 0
+
+    override fun setVoice(id: Int) = Unit
+
     /** 新一轮回答开始：清掉上一轮残留。 */
     override fun beginTurn() {
         main.post {

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.swarmflow.voiceagent.voice.VoicePreset
 
 /** 用户自己填的模型接入参数（BYOK：Key 只存在本机）。 */
 data class AgentSettings(
@@ -12,6 +13,8 @@ data class AgentSettings(
     val model: String = DEFAULT_MODEL,
     val apiKey: String = "",
     val speechRate: Float = 1.0f,
+    /** 选中的音色，存的是 [VoicePreset] 的下标而不是模型 sid，换模型也不会错位。 */
+    val voiceIndex: Int = VoicePreset.DEFAULT.ordinal,
 ) {
     val isReady: Boolean get() = apiKey.isNotBlank() && baseUrl.isNotBlank()
 
@@ -48,6 +51,7 @@ class SettingsStore(context: Context) {
             model = prefs.getString(KEY_MODEL, "").orEmpty().ifBlank { AgentSettings.DEFAULT_MODEL },
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
             speechRate = prefs.getFloat(KEY_RATE, 1.0f).coerceIn(0.6f, 1.4f),
+            voiceIndex = prefs.getInt(KEY_VOICE, VoicePreset.DEFAULT.ordinal),
         )
         set(newValue) {
             prefs.edit()
@@ -55,6 +59,7 @@ class SettingsStore(context: Context) {
                 .putString(KEY_MODEL, newValue.model)
                 .putString(KEY_API_KEY, newValue.apiKey)
                 .putFloat(KEY_RATE, newValue.speechRate)
+                .putInt(KEY_VOICE, newValue.voiceIndex)
                 .apply()
         }
 
@@ -79,5 +84,6 @@ class SettingsStore(context: Context) {
         const val KEY_MODEL = "model"
         const val KEY_API_KEY = "api_key"
         const val KEY_RATE = "speech_rate"
+        const val KEY_VOICE = "voice_index"
     }
 }

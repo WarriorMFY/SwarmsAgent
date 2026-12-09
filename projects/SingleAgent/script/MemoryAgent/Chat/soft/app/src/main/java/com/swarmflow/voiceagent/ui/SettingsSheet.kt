@@ -1,13 +1,20 @@
 package com.swarmflow.voiceagent.ui
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -20,15 +27,17 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.swarmflow.voiceagent.data.AgentSettings
+import com.swarmflow.voiceagent.voice.VoicePreset
 
 /**
- * BYOK 设置页：Base URL / 模型 / API Key / 语速。
+ * BYOK 设置页：Base URL / 模型 / API Key / 语速 / 人声。
  * Key 只保存在本机（[encrypted] 为 false 时明确告知是明文）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -37,6 +46,7 @@ fun SettingsSheet(
     initial: AgentSettings,
     encrypted: Boolean,
     onDismiss: () -> Unit,
+    onPreview: (AgentSettings) -> Unit,
     onSave: (AgentSettings) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -44,12 +54,23 @@ fun SettingsSheet(
     var model by remember { mutableStateOf(initial.model) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var rate by remember { mutableStateOf(initial.speechRate) }
+    var voice by remember { mutableStateOf(VoicePreset.of(initial.voiceIndex)) }
     var reveal by remember { mutableStateOf(false) }
+
+    // 试听和保存用的是同一份值，避免“试听听到 1.3x，保存下来还是 1.0x”
+    fun collect() = AgentSettings(
+        baseUrl = baseUrl.trim(),
+        model = model.trim(),
+        apiKey = apiKey.trim(),
+        speechRate = rate,
+        voiceIndex = voice.ordinal,
+    )
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp)
         ) {
@@ -121,17 +142,15 @@ fun SettingsSheet(
             )
 
             Spacer(Modifier.height(12.dp))
+            VoicePicker(
+                selected = voice,
+                onSelect = { voice = it },
+                onPreview = { onPreview(collect()) },
+            )
+
+            Spacer(Modifier.height(12.dp))
             Button(
-                onClick = {
-                    onSave(
-                        AgentSettings(
-                            baseUrl = baseUrl.trim(),
-                            model = model.trim(),
-                            apiKey = apiKey.trim(),
-                            speechRate = rate,
-                        )
-                    )
-                },
+                onClick = { onSave(collect()) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("保存")
@@ -139,6 +158,47 @@ fun SettingsSheet(
             TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
                 Text("取消")
             }
+        }
+    }
+}
+
+/**
+ * 人声更换：5 个横着排的选项 + 右边一个试听。
+ *
+ * 音色差异是从 174 个说话人的实测音高里挑出来的（见 [VoicePreset]），
+ * 不是随便取的 id，所以只给这 5 个，不暴露原始编号。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VoicePicker(
+    selected: VoicePreset,
+    onSelect: (VoicePreset) -> Unit,
+    onPreview: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = "人声更换",
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onPreview) { Text("试听") }
+    }
+    Text(
+        text = selected.hint,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(8.dp))
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        VoicePreset.entries.forEach { preset ->
+            FilterChip(
+                selected = preset == selected,
+                onClick = { onSelect(preset) },
+                label = { Text(preset.label) },
+            )
         }
     }
 }

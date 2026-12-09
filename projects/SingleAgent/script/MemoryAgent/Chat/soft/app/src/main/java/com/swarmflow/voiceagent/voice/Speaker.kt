@@ -24,6 +24,12 @@ interface Speaker {
 
     fun setRate(value: Float)
 
+    /** 可选音色数；0 表示这个引擎不支持换音色（系统 TTS 的音色由 ROM 决定）。 */
+    val voiceCount: Int
+
+    /** 切换音色。id 越界由实现自行收敛，不会抛异常。 */
+    fun setVoice(id: Int)
+
     /** 新一轮回答开始：清掉上一轮残留。 */
     fun beginTurn()
 

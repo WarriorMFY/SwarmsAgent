@@ -150,6 +150,8 @@ fun VoiceScreen(loop: AgentLoop) {
             initial = settings,
             encrypted = loop.isKeyEncrypted(),
             onDismiss = { showSettings = false },
+            // 试听只推给引擎，不落盘；用户真选了再点保存
+            onPreview = { loop.previewVoice(it) },
             onSave = {
                 loop.updateSettings(it)
                 showSettings = false

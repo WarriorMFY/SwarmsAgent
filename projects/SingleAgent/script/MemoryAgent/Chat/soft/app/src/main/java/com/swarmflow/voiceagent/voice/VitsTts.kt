@@ -13,6 +13,9 @@ import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
@@ -44,6 +47,10 @@ class VitsTts(private val context: Context) : Speaker {
 
     @Volatile
     private var rate = 1.0f
+
+    /** 当前音色对应的模型说话人编号。aishell3 是多说话人模型，换 sid 就是换人声。 */
+    @Volatile
+    private var speakerId = VoicePreset.DEFAULT.sid
 
     @Volatile
     private var streamEnded = false
@@ -91,6 +98,60 @@ class VitsTts(private val context: Context) : Speaker {
 
     override fun setRate(value: Float) {
         rate = value.coerceIn(0.6f, 1.4f)
+    }
+
+    /** 可选音色数。不是 174——只暴露经实测筛选过的 [VoicePreset] 那 5 个。 */
+    override val voiceCount: Int get() = VoicePreset.entries.size
+
+    /**
+     * 切换音色。[id] 是 [VoicePreset] 的下标，不是模型 sid：
+     * 下标稳定，sid 只在这里出现，换模型不影响设置里存的值。
+     */
+    override fun setVoice(id: Int) {
+        speakerId = VoicePreset.of(id).sid
+    }
+
+    /**
+     * 调试用：让多个音色念同一句话并存成 wav，事后再按声学指标挑人声。
+     * 只能从后台线程调（合成是同步的）。这里遍历的是模型真实的说话人编号，
+     * 不是 [voiceCount]（那只是对外开放的预设数量）。
+     */
+    fun dumpVoices(text: String, outDir: File, ids: IntProgression): Int {
+        val tts = ensureEngine() ?: return 0
+        val total = runCatching { tts.numSpeakers() }.getOrDefault(0)
+        if (!outDir.exists()) outDir.mkdirs()
+        var done = 0
+        for (id in ids) {
+            if (id < 0 || id >= total) continue
+            val audio = runCatching { tts.generate(text, id, 1.0f) }
+                .onFailure { Log.e(TAG, "音色 $id 合成失败", it) }
+                .getOrNull() ?: continue
+            val file = File(outDir, "spk_%03d_%d.wav".format(id, audio.sampleRate))
+            runCatching {
+                writeWav(file, audio.samples, audio.sampleRate)
+                done++
+            }.onFailure { Log.e(TAG, "写 wav 失败：$file", it) }
+        }
+        Log.i(TAG, "导出 $done 个音色样本 -> ${outDir.absolutePath}")
+        return done
+    }
+
+    private fun writeWav(file: File, samples: FloatArray, sampleRate: Int) {
+        val pcm = ByteArray(samples.size * 2)
+        for (i in samples.indices) {
+            val v = (samples[i].coerceIn(-1f, 1f) * 32767f).toInt()
+            pcm[i * 2] = (v and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+        }
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVE".toByteArray())
+        header.put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
+        header.putInt(sampleRate).putInt(sampleRate * 2).putShort(2).putShort(16)
+        header.put("data".toByteArray()).putInt(pcm.size)
+        FileOutputStream(file).use { out ->
+            out.write(header.array())
+            out.write(pcm)
+        }
     }
 
     override fun beginTurn() {
@@ -152,10 +213,17 @@ class VitsTts(private val context: Context) : Speaker {
                 return
             }
             val started = System.currentTimeMillis()
-            val cost = runCatching { tts.generate(text, SPEAKER_ID, rate) }
+            // 换过模型时旧 sid 可能越界，念之前对模型自报的人数再收一下
+            val total = runCatching { tts.numSpeakers() }.getOrDefault(1)
+            val sid = speakerId.coerceIn(0, (total - 1).coerceAtLeast(0))
+            val cost = runCatching { tts.generate(text, sid, rate) }
                 .onFailure { Log.e(TAG, "合成失败：$text", it) }
                 .getOrNull() ?: continue
-            Log.i(TAG, "合成 ${System.currentTimeMillis() - started}ms  ${cost.samples.size} 点  «$text»")
+            Log.i(
+                TAG,
+                "合成 ${System.currentTimeMillis() - started}ms  ${cost.samples.size} 点" +
+                    "  ${cost.sampleRate}Hz  音色 $sid  «$text»",
+            )
             if (cancelled) continue
             play(cost.samples, cost.sampleRate)
         }
@@ -314,9 +382,6 @@ class VitsTts(private val context: Context) : Speaker {
         const val MODEL_DIR_NAME = "tts-vits-zh-aishell3"
         const val MODEL_ASSET = "$MODEL_DIR_NAME.zip"
         const val MODEL_ONNX = "vits-aishell3.int8.onnx"
-
-        /** aishell3 是多说话人模型，固定挑一个音色，别每句换人。 */
-        const val SPEAKER_ID = 0
 
         /** 缺任何一个都当没装好，宁可重新解压一次。 */
         val MODEL_FILES = listOf(MODEL_ONNX, "lexicon.txt", "tokens.txt")

@@ -14,6 +14,7 @@ import com.swarmflow.voiceagent.voice.SpeechText
 import com.swarmflow.voiceagent.voice.Stt
 import com.swarmflow.voiceagent.voice.Tts
 import com.swarmflow.voiceagent.voice.VitsTts
+import com.swarmflow.voiceagent.voice.VoicePreset
 import com.swarmflow.voiceagent.voice.VoskStt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -84,9 +85,21 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     private var spokenSentences = 0
     private val answerBuffer = StringBuilder()
 
+    /** 正在放设置页里的试听；播完要回 IDLE，而不是像对话那样重新开麦。 */
+    private var previewPending = false
+
     init {
-        tts.onQueueDrained = { if (running) beginListening() }
+        tts.onQueueDrained = {
+            when {
+                previewPending -> {
+                    previewPending = false
+                    _ui.update { it.copy(state = AgentState.IDLE, status = "音色试听完成") }
+                }
+                running -> beginListening()
+            }
+        }
         tts.onUnavailable = {
+            previewPending = false
             val hint = if (tts === vitsTts) {
                 "离线播报启动失败，只能用文字回答"
             } else {
@@ -95,6 +108,7 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(ttsUnavailable = true, status = hint) }
         }
         tts.init()
+        applySpeech()
 
         stt.listener = object : SpeechInput.Listener {
             override fun onPartial(text: String) {
@@ -154,10 +168,39 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     fun updateSettings(newValue: AgentSettings) {
         settingsStore.value = newValue
         _settings.value = settingsStore.value
-        tts.setRate(_settings.value.speechRate)
+        applySpeech()
         if (!running && _ui.value.status.startsWith("请先在右上角设置里填入")) {
             _ui.update { it.copy(status = "点开始，然后直接说话") }
         }
+    }
+
+    /** 把语速和音色推给播报引擎；系统 TTS 不支持换音色，[Speaker.setVoice] 会自动忽略。 */
+    private fun applySpeech(source: AgentSettings = _settings.value) {
+        tts.setRate(source.speechRate)
+        vitsTts.setVoice(source.voiceIndex)
+    }
+
+    /**
+     * 设置页里的「试听」：用选中的音色念一句，不经过 LLM、不写记忆。
+     *
+     * 不落盘——用户可能只是滑过来试听一下，最后没点保存。真正的保存走 [updateSettings]。
+     */
+    fun previewVoice(settings: AgentSettings) {
+        applySpeech(settings)
+        if (!tts.isAvailable) {
+            _ui.update {
+                it.copy(ttsUnavailable = true, status = "端内播报不可用，无法试听音色")
+            }
+            return
+        }
+        val voice = VoicePreset.of(settings.voiceIndex)
+        previewPending = true
+        _ui.update {
+            it.copy(state = AgentState.SPEAKING, status = "试听「${voice.label}」音色…")
+        }
+        tts.beginTurn()
+        tts.enqueue(PREVIEW_TEXT)
+        tts.markStreamEnd()
     }
 
     // ---- 循环内部 ----
@@ -226,6 +269,29 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         tts.beginTurn()
         tts.enqueue(text)
         tts.markStreamEnd()
+    }
+
+    /**
+     * 调试入口：让多个音色念同一句话并存成 wav，事后用声学指标挑人声。
+     * `adb shell am start -n com.swarmflow.voiceagent/.MainActivity --es dump "你好，我是你的语音助手。"`
+     */
+    fun debugDumpVoices(text: String, step: Int) {
+        if (!BuildConfig.DEBUG || text.isBlank()) return
+        val dir = java.io.File(getApplication<Application>().filesDir, "voice_samples")
+        Thread {
+            val n = vitsTts.dumpVoices(text, dir, 0..173 step step.coerceAtLeast(1))
+            android.util.Log.i("AgentLoop", "音色样本 $n 个 -> ${dir.absolutePath}")
+        }.start()
+    }
+
+    /**
+     * 调试入口：直接改写设置里的音色下标（0~4），用来在无人值守时逐个验听。
+     * `adb shell am start -n com.swarmflow.voiceagent/.MainActivity --es voice 4 --es speak "..."`
+     */
+    fun debugSetVoice(index: Int) {
+        if (!BuildConfig.DEBUG) return
+        val clamped = index.coerceIn(0, VoicePreset.entries.size - 1)
+        updateSettings(settingsStore.value.copy(voiceIndex = clamped))
     }
 
     private fun beginListening() {
@@ -347,6 +413,9 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         const val RETRY_DELAY_MS = 2000L
         const val TEXT_ONLY_DWELL_MS = 1500L
         const val MAX_SPOKEN_SENTENCES = 6
+
+        /** 试听用的句子：长度适中，话头话尾都有，能听出语气和尾音。 */
+        const val PREVIEW_TEXT = "你好，我是你的语音助手，有什么可以帮你？"
 
         val SUMMARY_SYSTEM = """
             你在压缩一段语音对话的记忆。

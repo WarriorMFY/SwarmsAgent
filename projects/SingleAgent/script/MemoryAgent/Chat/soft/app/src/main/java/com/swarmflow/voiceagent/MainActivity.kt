@@ -59,17 +59,24 @@ class MainActivity : ComponentActivity() {
         // 把一段 WAV 当作"用户说的话"，跳过麦克风直接验识别
         val wav = intent?.getStringExtra(EXTRA_WAV)
         if (!wav.isNullOrEmpty()) loop.debugListen(File(wav))
-        // 只验播报：不经过 LLM，直接念一句
+        // 只验播报：不经过 LLM，直接念一句；配合 EXTRA_VOICE 逐个验听音色
+        val voice = intent?.getStringExtra(EXTRA_VOICE)?.trim()?.toIntOrNull()
+        if (voice != null) loop.debugSetVoice(voice)
         val speak = intent?.getStringExtra(EXTRA_SPEAK)?.trim()
         if (!speak.isNullOrEmpty()) loop.debugSpeak(speak)
         // 麦克风电平探针：确认宿主麦克风的声音真的进了虚拟机
         if (intent?.getStringExtra(EXTRA_PROBE) == "mic") MicProbe.run()
+        // 导出多个音色的 wav 样本，用来事后挑人声
+        val dump = intent?.getStringExtra(EXTRA_DUMP)?.trim()
+        if (!dump.isNullOrEmpty()) loop.debugDumpVoices(dump, 2)
     }
 
     private companion object {
         const val EXTRA_SAY = "say"
         const val EXTRA_WAV = "wav"
         const val EXTRA_SPEAK = "speak"
+        const val EXTRA_VOICE = "voice"
         const val EXTRA_PROBE = "probe"
+        const val EXTRA_DUMP = "dump"
     }
 }
