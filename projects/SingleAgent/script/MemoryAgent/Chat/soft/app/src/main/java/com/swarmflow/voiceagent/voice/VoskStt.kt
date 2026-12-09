@@ -13,6 +13,7 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
 import java.util.zip.ZipInputStream
+import kotlin.math.sqrt
 
 /**
  * 端内离线语音识别（Vosk + 中文小模型）。
@@ -28,6 +29,9 @@ import java.util.zip.ZipInputStream
 class VoskStt(private val context: Context) : SpeechInput {
 
     override var listener: SpeechInput.Listener? = null
+
+    /** 采到声音的实时电平：界面拿它驱动声波强弱。 */
+    override var onLevel: ((Float) -> Unit)? = null
 
     private var model: Model? = null
     private var worker: Thread? = null
@@ -139,6 +143,19 @@ class VoskStt(private val context: Context) : SpeechInput {
             while (active) {
                 val read = record.read(buffer, 0, buffer.size)
                 if (read <= 0) continue
+                // 实时电平：PCM16 小端，每两个字节一个样本
+                var energy = 0.0
+                val limit = read - (read % 2)
+                var i = 0
+                while (i < limit) {
+                    val lo = buffer[i].toInt() and 0xFF
+                    val hi = buffer[i + 1].toInt()
+                    val v = ((hi shl 8) or lo).toShort() / 32768f
+                    energy += v * v
+                    i += 2
+                }
+                val count = (limit / 2).coerceAtLeast(1)
+                onLevel?.invoke((sqrt(energy / count) * 6f).toFloat().coerceIn(0f, 1f))
                 if (recognizer.acceptWaveForm(buffer, read)) {
                     val text = textOf(recognizer.result, "text")
                     // 静音段落 Vosk 也会判端点，此时 text 为空，继续听就行，不用重启引擎

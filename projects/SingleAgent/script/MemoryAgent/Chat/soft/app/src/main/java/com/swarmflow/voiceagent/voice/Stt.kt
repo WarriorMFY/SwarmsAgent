@@ -26,6 +26,9 @@ class Stt(private val context: Context) : SpeechInput {
 
     override var listener: SpeechInput.Listener? = null
 
+    /** 系统识别不给实时电平，声波只能靠状态驱动。 */
+    override var onLevel: ((Float) -> Unit)? = null
+
     private val main = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var active = false

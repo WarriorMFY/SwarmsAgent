@@ -37,7 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-enum class AgentState { IDLE, LISTENING, THINKING, SPEAKING, ERROR }
+enum class AgentState { IDLE, LISTENING, THINKING, SPEAKING, ERROR, LONG_LISTENING }
 
 /** 打字聊天的一条消息；role 与 LLM 一致（user / assistant）。 */
 data class ChatMessage(val role: String, val text: String)
@@ -121,7 +121,18 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     val chat: StateFlow<ChatUi> = _chat.asStateFlow()
     private var chatJob: Job? = null
 
+    /** 实时音量（0..1）：识别与播报两条链路都会往里推，界面拿它驱动声波。 */
+    private val _level = MutableStateFlow(0f)
+    val level: StateFlow<Float> = _level.asStateFlow()
+    @Volatile
+    private var smoothLevel = 0f
+
     private var running = false
+
+    /** 长句模式：持续侦听、逐句累积，用户点「结束」才提交。 */
+    private var longSession = false
+    private val longBuffer = StringBuilder()
+    private var longTimeoutJob: Job? = null
     private var turnJob: Job? = null
     private var retryJob: Job? = null
     private var summaryJob: Job? = null
@@ -139,6 +150,11 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
                     _ui.update { it.copy(state = AgentState.IDLE, status = "音色试听完成") }
                 }
                 running -> beginListening()
+                // 长句模式：播完就回待机，不自动开麦（等用户再长按）
+                _ui.value.state == AgentState.SPEAKING ->
+                    _ui.update {
+                        it.copy(state = AgentState.IDLE, status = "点开始，然后直接说话")
+                    }
             }
         }
         tts.onUnavailable = {
@@ -155,9 +171,15 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         _memoryBytes.value = runCatching { memory.sizeBytes() }.getOrDefault(0L)
         refreshChatHistory()
 
+        // 电平从具体引擎推上来，界面只关心一个 0..1 的值
+        stt.onLevel = { pushLevel(it) }
+        tts.onLevel = { pushLevel(it) }
+
         stt.listener = object : SpeechInput.Listener {
             override fun onPartial(text: String) {
-                if (_ui.value.state == AgentState.LISTENING) {
+                if (_ui.value.state == AgentState.LISTENING ||
+                    _ui.value.state == AgentState.LONG_LISTENING
+                ) {
                     // 打日志是为了调麦时能看出“到底采到声音没有”，UI 上也同步显示
                     Log.i(TAG, "partial: $text")
                     _ui.update { it.copy(heard = text.trim()) }
@@ -166,7 +188,14 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
             override fun onFinal(text: String) {
                 Log.i(TAG, "final: $text")
-                onUserSaid(text)
+                if (longSession) {
+                    // 长句模式：逐句累积，不提交，等用户点「结束」
+                    if (longBuffer.isNotEmpty()) longBuffer.append('，')
+                    longBuffer.append(text)
+                    _ui.update { it.copy(heard = longBuffer.toString()) }
+                } else {
+                    onUserSaid(text)
+                }
             }
 
             override fun onErrorHint(hint: String) {
@@ -208,6 +237,12 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
     fun pause() {
         running = false
+        longSession = false
+        longBuffer.setLength(0)
+        longTimeoutJob?.cancel()
+        longTimeoutJob = null
+        smoothLevel = 0f
+        _level.value = 0f
         turnJob?.cancel()
         turnJob = null
         retryJob?.cancel()
@@ -244,6 +279,19 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
     /** 一行记忆状态（内容/字节数/窗口条数），供设置页或调试查看。 */
     fun memoryState(): String = memory.describe()
+
+    /**
+     * 电平平滑：上升快（说话立刻反应）、下降慢（像音频表的回弹），
+     * 否则 100ms 一次的 RMS 会让波纹一跳一跳的，不丝滑。
+     */
+    private fun pushLevel(raw: Float) {
+        var v = raw.coerceIn(0f, 1f)
+        // 底噪不参与驱动：安静时保持恒定基线，波纹才是匀速的呼吸而不是抖
+        if (v < NOISE_GATE) v = 0f
+        val coeff = if (v > smoothLevel) 0.45f else 0.06f
+        smoothLevel += (v - smoothLevel) * coeff
+        _level.value = smoothLevel
+    }
 
     /**
      * 刷新文字聊天的历史。
@@ -465,6 +513,9 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
     private fun beginListening() {
         if (!running) return
+        // 每轮开麦前把波形归零，避免上一轮的高电平残留
+        smoothLevel = 0f
+        _level.value = 0f
         speech.reset()
         _ui.update { it.copy(state = AgentState.LISTENING, status = "正在听…", heard = "") }
         stt.start()
@@ -473,6 +524,63 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     private fun onUserSaid(text: String) {
         if (!running) return
         stt.stop()
+        submitUtterance(text, long = false)
+    }
+
+    /**
+     * 长句模式：持续侦听，把用户说的每句话累积起来，直到手动点「结束」。
+     *
+     * 和短句模式的差别：不自动断句提交、不播报中间结果，只在结束时把整段话一次性交给 LLM，
+     * 回答也允许更完整（提示词用 [AgentPrompt.VOICE_LONG_SUFFIX]）。
+     */
+    fun beginLongListening() {
+        if (longSession) return
+        if (running) pause()
+        if (!settingsStore.value.isReady) {
+            _ui.update {
+                it.copy(state = AgentState.IDLE, status = "请先在右上角设置里填入 API Key")
+            }
+            return
+        }
+        running = true
+        longSession = true
+        longBuffer.setLength(0)
+        _ui.update {
+            it.copy(
+                state = AgentState.LONG_LISTENING,
+                status = "持续侦听中…说完点「发送」",
+                heard = "",
+                answer = "",
+            )
+        }
+        stt.start()
+        // 超时保护：一直不说话也不至于永远挂着麦
+        longTimeoutJob?.cancel()
+        longTimeoutJob = scope.launch {
+            delay(LONG_SESSION_TIMEOUT_MS)
+            if (longSession) endLongListening()
+        }
+    }
+
+    /** 结束长句会话：把累积的文本一次性提交；空文本直接回待机。 */
+    fun endLongListening() {
+        if (!longSession) return
+        longSession = false
+        longTimeoutJob?.cancel()
+        longTimeoutJob = null
+        stt.stop()
+        val text = longBuffer.toString().trim()
+        longBuffer.setLength(0)
+        running = false
+        if (text.isEmpty()) {
+            _ui.update { it.copy(state = AgentState.IDLE, status = "这段没有听到内容") }
+            return
+        }
+        submitUtterance(text, long = true)
+    }
+
+    /** 一轮语音问答：短句/长句共用，只有通道后缀不同，落盘与播报逻辑一模一样。 */
+    private fun submitUtterance(text: String, long: Boolean) {
         turnJob?.cancel()
         tts.beginTurn()
         answerBuffer.setLength(0)
@@ -486,9 +594,10 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
                 // 注入什么由后端决定：严格版把 memory.md 全文当 system；窗口版给摘要 + 最近若干条
                 val payload = withContext(Dispatchers.IO) { memory.payload() }
                 // 语音通道的格式/长度要求单独追加，不写进记忆文件
-                val system = payload.system?.let { it + "\n\n" + AgentPrompt.VOICE_SUFFIX }
+                val suffix = if (long) AgentPrompt.VOICE_LONG_SUFFIX else AgentPrompt.VOICE_SUFFIX
+                val system = payload.system?.let { it + "\n\n" + suffix }
                 val reply = system?.let { llm.streamWithSystem(it, text) }
-                    ?: llm.stream(payload.turns, payload.summary, text, AgentPrompt.VOICE_SUFFIX)
+                    ?: llm.stream(payload.turns, payload.summary, text, suffix)
                 reply.collect { delta ->
                     answerBuffer.append(delta)
                     _ui.update { it.copy(answer = Sanitizer.display(answerBuffer.toString())) }
@@ -579,6 +688,12 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         const val RETRY_DELAY_MS = 2000L
         const val TEXT_ONLY_DWELL_MS = 1500L
         const val MAX_SPOKEN_SENTENCES = 6
+
+        /** 长句模式的超时保护：到时间自动结束并提交，避免麦克风一直挂着。 */
+        const val LONG_SESSION_TIMEOUT_MS = 120_000L
+
+        /** 底噪门限：低于它当安静处理，避免波纹随环境噪声小幅抖动。 */
+        const val NOISE_GATE = 0.12f
 
         /** 试听用的句子：长度适中，话头话尾都有，能听出语气和尾音。 */
         const val PREVIEW_TEXT = "你好，我是你的聊天助手，有什么可以帮你？"

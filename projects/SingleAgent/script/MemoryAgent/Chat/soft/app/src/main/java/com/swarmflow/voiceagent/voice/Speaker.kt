@@ -18,6 +18,9 @@ interface Speaker {
     /** 引擎不可用（没语音包 / 初始化失败）。 */
     var onUnavailable: (() -> Unit)?
 
+    /** 播放中的实时音量（0..1），给界面声波用；不实现的引擎保持 null。 */
+    var onLevel: ((Float) -> Unit)?
+
     val isAvailable: Boolean
 
     fun init()

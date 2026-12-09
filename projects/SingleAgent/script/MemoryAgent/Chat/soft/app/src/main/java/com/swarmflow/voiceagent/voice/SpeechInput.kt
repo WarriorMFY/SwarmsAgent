@@ -20,6 +20,9 @@ interface SpeechInput {
 
     var listener: Listener?
 
+    /** 实时音量（0..1），给界面声波用；不实现的引擎保持 null。 */
+    var onLevel: ((Float) -> Unit)?
+
     fun hasPermission(): Boolean
     fun start()
     fun stop()

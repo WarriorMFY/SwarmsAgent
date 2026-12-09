@@ -14,6 +14,7 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import java.io.File
 import java.util.zip.ZipInputStream
+import kotlin.math.sqrt
 
 /**
  * 端内流式语音识别（sherpa-onnx + 中文 Paraformer）。
@@ -28,6 +29,9 @@ import java.util.zip.ZipInputStream
 class SherpaStt(private val context: Context) : SpeechInput {
 
     override var listener: SpeechInput.Listener? = null
+
+    /** 采到声音的实时电平：界面拿它驱动声波强弱。 */
+    override var onLevel: ((Float) -> Unit)? = null
 
     private var recognizer: OnlineRecognizer? = null
     private var worker: Thread? = null
@@ -174,6 +178,10 @@ class SherpaStt(private val context: Context) : SpeechInput {
                 val read = record.read(pcm, 0, pcm.size)
                 if (read <= 0) continue
                 val samples = FloatArray(read) { pcm[it] / 32768f }
+                // 实时电平：安静时接近 0，说话时明显抬起
+                var energy = 0.0
+                for (s in samples) energy += s * s
+                onLevel?.invoke((sqrt(energy / read) * 6f).toFloat().coerceIn(0f, 1f))
                 stream.acceptWaveform(samples, SAMPLE_RATE)
                 while (asr.isReady(stream)) asr.decode(stream)
 

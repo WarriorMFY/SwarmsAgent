@@ -20,6 +20,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
+import kotlin.math.sqrt
 
 /**
  * 端内离线语音播报（sherpa-onnx + Matcha 中文 baker 模型）。
@@ -43,6 +44,9 @@ class VitsTts(private val context: Context) : Speaker {
 
     override var onQueueDrained: (() -> Unit)? = null
     override var onUnavailable: (() -> Unit)? = null
+
+    /** 播放中的实时电平：按播放头位置取波形算 RMS，界面拿它驱动声波。 */
+    override var onLevel: ((Float) -> Unit)? = null
 
     private val main = Handler(Looper.getMainLooper())
     /** 待合成文本（上层一句一句塞进来）。 */
@@ -416,13 +420,29 @@ class VitsTts(private val context: Context) : Speaker {
             val target = base + offset
             var waited = 0L
             while (!cancelled && player.playbackHeadPosition < target && waited < MAX_DRAIN_MS) {
+                // 跟着播放头算电平，界面声波就能跟着声音起伏
+                emitLevel(pcm, (player.playbackHeadPosition - base).coerceIn(0, pcm.size - 1))
                 Thread.sleep(20)
                 waited += 20
             }
+            onLevel?.invoke(0f)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }
         if (cancelled) runCatching { player.pause() }
+    }
+
+    /** 按播放头位置取一小段波形算电平，让界面声波跟着播放起伏。 */
+    private fun emitLevel(pcm: ShortArray, position: Int) {
+        val end = (position + LEVEL_WINDOW).coerceAtMost(pcm.size)
+        if (end <= position) return
+        var sum = 0.0
+        for (i in position until end) {
+            val v = pcm[i] / 32768f
+            sum += v * v
+        }
+        val rms = sqrt(sum / (end - position))
+        onLevel?.invoke((rms * 8f).toFloat().coerceIn(0f, 1f))
     }
 
     /**
@@ -475,6 +495,9 @@ class VitsTts(private val context: Context) : Speaker {
 
         /** 等播放头走完的上限，防止 AudioTrack 状态异常时把播报线程卡死。 */
         const val MAX_DRAIN_MS = 30_000L
+
+        /** 电平滑动窗口（样本数）：约 23ms@44.1k，够算出当前响度又不至于滞后。 */
+        const val LEVEL_WINDOW = 1024
 
         /** 缺任何一个都当没装好，宁可重新解压一次。 */
         val MODEL_FILES = listOf(

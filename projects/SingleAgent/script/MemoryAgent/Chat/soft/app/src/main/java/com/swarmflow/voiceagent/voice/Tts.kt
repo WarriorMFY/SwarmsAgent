@@ -26,6 +26,9 @@ class Tts(private val context: Context) : Speaker {
     override var onQueueDrained: (() -> Unit)? = null
     override var onUnavailable: (() -> Unit)? = null
 
+    /** 系统 TTS 拿不到播放电平，界面声波退化为状态驱动。 */
+    override var onLevel: ((Float) -> Unit)? = null
+
     private val main = Handler(Looper.getMainLooper())
     private val queue = ArrayDeque<String>()
     private var engine: TextToSpeech? = null
