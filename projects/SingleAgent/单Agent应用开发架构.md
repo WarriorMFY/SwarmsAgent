@@ -1,15 +1,47 @@
 注意：此文件LLM只读！！！
 
 如何最大化利用我们唯一真正稀缺的资源：人类的时间和注意力。
-单Agent应用开发 = LLM + Tool + Prompt = 适配具体场景；本质上一个具体场景拥有唯一一个适配的Agent应用。
-            -> LLM 选型
-            -> Tool定制
-            -> Prompt工程
+单Agent应用开发 = LLM + Tool + Prompt = 适配具体场景；
+本质上一个具体场景拥有唯一一个适配的Agent应用。
+    -> LLM 选型
+    -> Tool定制
+    -> Prompt工程
 
-版本1: 当前版本 
-    地址：projects\SingleAgent\script\MemoryAgent\README.md
-    
+术语：
+    #输入
+    1.提示词(prompt)，抽象级描述，指可以发给LLM的各种格式的信息。注意，这是个全集(相对下面术语)，包括：文件，字符串，等等。
+    2.记忆(memory)，跨多次调用过程中都要发给LLM的提示词。
+    3.对话(input)，在第x次对话中“用户在对话框输入的提示词”信息
+    4.指令(command)，应该说“第x次调用的指令”，指具体一次调用LLM接口中传入给LLM所有提示词。
+    ...
+
+    #输出
+    1.正文结果，一次调用结束后，LLM返回的问题响应信息。
+    2.思维推导，一次调用结束后，LLM返回的中间推理信息
+   
+    ...
+
+    #空间
+    1.上下文空间(context_token)，特定一个LLM可以接受输入+输出的最大提示词上限，以token为单位，下面所有空间都占用该空间。
+    2.输入空间(input_token, prompt_token)，一次调用中传入的所有“提示词”占据的token数量。
+    3.输出空间(output_token)，一次生成过程中由模型对提示词逐个补全占用的token数量。由于怕模型陷入无限循环，所以模型参数中都有MAX_TOKEN，用来对输出空间进行机械限制！注意：推理模型的输出空间=推理空间+正文空间。
+    4.推理空间(reason_token)，由全局参数MAX_TOKEN以及模型上下文空间限制，生成预算越大, token消耗越大，推理空间也越大。
+    5.正文空间(content_token)，同上受上下文空间以及MAX_TOKEN限制，与推理空间竞争输出空间。
+    6.记忆空间，在上一次调用结束，这一次调用之前，上下文空间中由“记忆”占据的量
+  
+    ...
+
+    #数据
+    1.训练数据集(llmdata)，一个LLM在当前时刻由厂商内部完成的一定量的训练数据集合，其会随时间进行更新。
+    ...
+
+
+版本1: 当前版本
+    架构：LLM(固定) + Tool(固定) + Prompt(变化)
+    入口：见对应目录下与目录同名的.md文件
     方案: 
+        1.记忆Agent -> projects\SingleAgent\script\MemoryAgent
+        2.采样Agent -> projects\SingleAgent\script\PureAgent
    
 ---
 版本2：待定

@@ -19,6 +19,9 @@ local.properties
 .kotlin/
 /logs/
 
+# 截图只作本地验收证据，不入仓库
+screenshots/
+
 # 大体积产物与模型（不进仓库，按 README 用 tools/ 脚本自行下载）
 /dist/
 tools/_dl/

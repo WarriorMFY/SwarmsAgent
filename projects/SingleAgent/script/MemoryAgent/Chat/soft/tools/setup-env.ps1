@@ -1,18 +1,20 @@
 # Install Android build toolchain from China mirrors (no Android Studio, no VPN).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File setup-env.ps1 -Phase all
-#        -Phase jdk|sdk|gradle|env|all
+#        -Phase jdk|sdk|gradle|env|avd|all
 param(
-    [ValidateSet('jdk', 'sdk', 'gradle', 'env', 'all')]
+    [ValidateSet('jdk', 'sdk', 'gradle', 'env', 'avd', 'all')]
     [string]$Phase = 'all'
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$Root = 'D:\Data\AndroidDev'
+$Root = 'E:\AITools\AndroidDev'
 $SdkDir = Join-Path $Root 'sdk'
 $JdkDir = Join-Path $Root 'jdk21'
 $GradleHome = Join-Path $Root 'gradle-8.14.3'
+$GradleUserHome = Join-Path $Root 'gradle-home'
+$AvdName = 'voice_agent_api36'
 
 function Ensure-Jdk {
     if (Test-Path (Join-Path $JdkDir 'bin\java.exe')) {
@@ -56,8 +58,8 @@ function Ensure-Sdk {
     $answers = 1..300 | ForEach-Object { 'y' }
     $answers | & $sdkManager --sdk_root=$SdkDir --licenses 2>&1 | Select-Object -Last 3
 
-    Write-Host '[sdk] install platform-tools / platforms;android-36 / build-tools;36.0.0'
-    & $sdkManager --sdk_root=$SdkDir 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 2>&1 | Select-Object -Last 8
+    Write-Host '[sdk] install platform-tools / platforms;android-36 / build-tools;36.0.0 / emulator / system-image'
+    & $sdkManager --sdk_root=$SdkDir 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'emulator' 'system-images;android-36;google_apis;x86_64' 2>&1 | Select-Object -Last 12
 }
 
 function Ensure-Gradle {
@@ -71,6 +73,29 @@ function Ensure-Gradle {
         Remove-Item $zip -Force
     }
     Write-Host "[gradle] $gradleBat"
+    New-Item -ItemType Directory -Force -Path $GradleUserHome | Out-Null
+    [Environment]::SetEnvironmentVariable('GRADLE_USER_HOME', $GradleUserHome, 'User')
+    Write-Host "[gradle] GRADLE_USER_HOME=$GradleUserHome"
+}
+
+function Ensure-Avd {
+    $avdManager = Join-Path $SdkDir 'cmdline-tools\latest\bin\avdmanager.bat'
+    $emulator = Join-Path $SdkDir 'emulator\emulator.exe'
+    if (-not (Test-Path $avdManager) -or -not (Test-Path $emulator)) { throw 'emulator/avdmanager missing, run -Phase sdk first' }
+    $env:JAVA_HOME = $JdkDir
+    $env:ANDROID_HOME = $SdkDir
+    & $emulator -accel-check
+    $existing = & $avdManager list avd 2>&1 | Out-String
+    if ($existing -match [regex]::Escape($AvdName)) {
+        Write-Host "[avd] already exists: $AvdName"
+        return
+    }
+    Write-Host "[avd] create $AvdName"
+    'no' | & $avdManager create avd -n $AvdName -k 'system-images;android-36;google_apis;x86_64' -d 'pixel_6' --force
+    $ini = Join-Path $env:USERPROFILE ".android\avd\$AvdName.avd\config.ini"
+    if (Test-Path $ini) {
+        Add-Content $ini "`nhw.keyboard=yes`nhw.gpu.mode=auto`ndisk.dataPartition.size=4096M`nvm.heapSize=512"
+    }
 }
 
 function Set-Env {
@@ -78,11 +103,13 @@ function Set-Env {
         (Join-Path $JdkDir 'bin'),
         (Join-Path $GradleHome 'bin'),
         (Join-Path $SdkDir 'platform-tools'),
-        (Join-Path $SdkDir 'cmdline-tools\latest\bin')
+        (Join-Path $SdkDir 'cmdline-tools\latest\bin'),
+        (Join-Path $SdkDir 'emulator')
     )
     [Environment]::SetEnvironmentVariable('JAVA_HOME', $JdkDir, 'User')
     [Environment]::SetEnvironmentVariable('ANDROID_HOME', $SdkDir, 'User')
     [Environment]::SetEnvironmentVariable('ANDROID_SDK_ROOT', $SdkDir, 'User')
+    [Environment]::SetEnvironmentVariable('GRADLE_USER_HOME', $GradleUserHome, 'User')
 
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = @()
@@ -99,6 +126,7 @@ switch ($Phase) {
     'sdk' { Ensure-Sdk }
     'gradle' { Ensure-Gradle }
     'env' { Set-Env }
-    'all' { Ensure-Jdk; Ensure-Sdk; Ensure-Gradle; Set-Env }
+    'avd' { Ensure-Avd }
+    'all' { Ensure-Jdk; Ensure-Sdk; Ensure-Gradle; Set-Env; Ensure-Avd }
 }
 Write-Host "[done] phase=$Phase"
