@@ -1,8 +1,8 @@
 注意：此文件LLM只读！！！
 
 如何最大化利用我们唯一真正稀缺的资源：人类的时间和注意力。
-单Agent应用开发 = LLM + Tool + Prompt = 适配具体场景；
-本质上一个具体场景拥有唯一一个适配的Agent应用。
+单Agent应用开发 = LLM + Tool + Prompt = **场景适配**；
+本质上一个***具体场景**拥有一个***适配的Agent应用**。
     -> LLM 选型
     -> Tool定制
     -> Prompt工程
@@ -37,7 +37,7 @@
 
 
 版本1: 当前版本
-    架构：LLM(固定) + Tool(固定) + Prompt(变化)
+    架构：LLM(固定) + Tool(固定) + Prompt(变化) = 提示词工程。本质上整个应用开发的核心就是“提示词设计与输入”，也就是说“对于特定的场景”如何规划“提示词”来进行适配。
     入口：见对应目录下与目录同名的.md文件
     方案: 
         1.记忆Agent -> projects\SingleAgent\script\MemoryAgent
