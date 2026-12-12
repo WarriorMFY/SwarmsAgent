@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inside · 灵感启发</title>
+<style>
+  :root { --bg:#0f1115; --pan:#171a21; --line:#262b36; --fg:#e6e8ee; --dim:#8b94a7; --acc:#4c8dff; --ok:#2ea36b; --warn:#d9822b; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.7 "Segoe UI","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; align-items:baseline; gap:14px; padding:12px 18px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header h1 span { color:var(--dim); font-weight:400; font-size:13px; }
+  #meta { color:var(--dim); font-size:12px; margin-left:auto; }
+  main { flex:1; display:grid; grid-template-columns:1fr 1fr; gap:14px; padding:14px 18px; min-height:0; }
+  .pane { background:var(--pan); border:1px solid var(--line); border-radius:10px; padding:12px; display:flex; flex-direction:column; min-height:0; }
+  .pane-hd { font-size:13px; font-weight:600; letter-spacing:.5px; margin-bottom:8px; display:flex; align-items:baseline; gap:10px; }
+  .hint { color:var(--dim); font-weight:400; font-size:12px; }
+  textarea { flex:1; resize:none; background:#0c0e13; color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:12px; font:13px/1.9 "Consolas","Microsoft YaHei",monospace; }
+  textarea:focus, select:focus, input:focus { outline:1px solid var(--acc); }
+  .bar { display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding-top:10px; }
+  .bar label { color:var(--dim); font-size:12px; display:flex; align-items:center; gap:5px; }
+  input[type=number] { width:52px; background:#0c0e13; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
+  select { background:#0c0e13; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:4px 6px; }
+  button { background:#222835; color:var(--fg); border:1px solid var(--line); border-radius:7px; padding:6px 14px; cursor:pointer; font-size:13px; }
+  button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; }
+  button.primary:disabled { opacity:.5; cursor:progress; }
+  .items { flex:1; overflow:auto; display:flex; flex-direction:column; gap:8px; }
+  .empty { color:var(--dim); font-size:13px; padding:24px 4px; }
+  .item { border:1px solid var(--line); border-left:3px solid var(--acc); border-radius:8px; padding:9px 11px; background:#12151c; display:flex; align-items:flex-start; gap:10px; }
+  .item.纵向 { border-left-color:var(--warn); }
+  .item.反向 { border-left-color:#c85555; }
+  .item .no { font:12px/1.6 "Consolas",monospace; color:var(--dim); min-width:44px; }
+  .item .tag { font-size:11px; padding:1px 6px; border-radius:20px; background:#222835; color:var(--dim); }
+  .item .body { flex:1; }
+  .item .act { display:flex; gap:6px; }
+  .item .act button { padding:2px 9px; font-size:12px; }
+  .item.gone { opacity:.35; text-decoration:line-through; }
+  details { margin-top:8px; border-top:1px solid var(--line); padding-top:8px; }
+  summary { color:var(--dim); font-size:12px; cursor:pointer; }
+  pre { background:#0c0e13; border:1px solid var(--line); border-radius:8px; padding:10px; font:12px/1.7 "Consolas","Microsoft YaHei",monospace; white-space:pre-wrap; word-break:break-all; max-height:210px; overflow:auto; color:#b9c2d0; }
+  pre b { color:var(--acc); }
+  footer { padding:8px 18px; border-top:1px solid var(--line); color:var(--dim); font-size:12px; font-family:"Consolas",monospace; }
+  footer.err { color:#ff7b72; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Inside <span>PureAgent · 灵感启发原型</span></h1>
+  <div id="meta">连接中…</div>
+</header>
+
+<main>
+  <section class="pane">
+    <div class="pane-hd">用户输入区<span class="hint">整段即本轮 command，服务端不存状态</span></div>
+    <textarea id="outline" spellcheck="false"></textarea>
+    <div class="bar">
+      <label>条数 <input type="number" id="count" min="1" max="8" value="3"></label>
+      <label><input type="checkbox" class="dir" value="横向" checked>横向</label>
+      <label><input type="checkbox" class="dir" value="纵向">纵向</label>
+      <label><input type="checkbox" class="dir" value="反向">反向</label>
+      <label>思考 <select id="effort"></select></label>
+      <button id="go" class="primary">继续启发</button>
+      <button id="export">导出 md</button>
+      <button id="reset">清空</button>
+    </div>
+  </section>
+
+  <section class="pane">
+    <div class="pane-hd">模型启发区<span class="hint" id="next"></span></div>
+    <div id="items" class="items"><div class="empty">点「继续启发」，候选条目落在这里；采纳的会写回左侧并标【已确认】。</div></div>
+    <details id="rawbox">
+      <summary>本轮 command 与思考过程</summary>
+      <pre id="prompt">（尚未发起）</pre>
+      <pre id="reason">（无思考内容）</pre>
+    </details>
+  </section>
+</main>
+
+<footer id="status">待命</footer>
+
+<script>
+const SEED = `1.智能体开发指南纲要
+    1.1 单Agent应用 = LLM + Tool + Prompt，适配具体场景【已确认】
+    1.2 提示词工程：好提示词是在采样 llmdata 里已有能力，提示词是向导不是老师【已确认】`;
+
+const $ = (id) => document.getElementById(id);
+const outline = $("outline"), items = $("items"), status = $("status");
+
+outline.value = localStorage.getItem("inside.outline") || SEED;
+outline.addEventListener("input", () => localStorage.setItem("inside.outline", outline.value));
+
+const LABEL = { "": "默认（thinking + high）", low: "low", high: "high", max: "max", none: "none（关思考）" };
+
+fetch("/api/meta").then(r => r.json()).then(m => {
+  $("meta").textContent = `model=${m.model}  max_tokens=${m.max_tokens}  无状态单发`;
+  $("effort").innerHTML = m.efforts.map(e => `<option value="${e}">${LABEL[e] || e}</option>`).join("");
+  $("effort").value = m.default_effort || "";
+}).catch(e => setErr("读 /api/meta 失败：" + e));
+
+function setErr(msg) { status.className = "err"; status.textContent = msg; }
+function setOk(msg) { status.className = ""; status.textContent = msg; }
+
+$("go").onclick = async () => {
+  const btn = $("go");
+  const dirs = [...document.querySelectorAll(".dir:checked")].map(c => c.value);
+  if (!dirs.length) return setErr("至少勾一个方向。");
+  btn.disabled = true;
+  setOk("采样中…（思考模式下这一步可能要十几秒）");
+  items.innerHTML = '<div class="empty">等待模型返回…</div>';
+  try {
+    const res = await fetch("/api/inspire", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outline: outline.value, count: +$("count").value, dirs, effort: $("effort").value })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    $("prompt").textContent = data.prompt;
+    $("reason").textContent = data.reasoning || "（本轮无 reasoning_content）";
+    $("next").textContent = `下一编号 ${data.next} · 返回 ${data.items.length} 条`;
+    render(data.items);
+    const u = data.usage || {};
+    setOk(`in=${u.prompt_tokens ?? "?"}  out=${u.completion_tokens ?? "?"}  reasoning=${u.reasoning_tokens ?? "0"}  finish=${u.finish ?? "?"}  用时=${data.elapsed}s`);
+  } catch (e) {
+    setErr("失败：" + e.message);
+    items.innerHTML = '<div class="empty">本轮无结果，见底部错误。</div>';
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+function render(list) {
+  if (!list.length) { items.innerHTML = '<div class="empty">模型没按契约输出（一行「编号 [方向] 正文」）。试试换方向或切回默认思考档。</div>'; return; }
+  items.innerHTML = "";
+  list.forEach(it => {
+    const el = document.createElement("div");
+    el.className = "item " + it.dir;
+    el.innerHTML = `<span class="no">${it.no}</span><span class="tag">${it.dir}</span><span class="body"></span>
+      <span class="act"><button class="ok">采纳</button><button>丢弃</button></span>`;
+    el.querySelector(".body").textContent = it.body;
+    el.querySelector(".ok").onclick = () => adopt(it, el);
+    el.querySelectorAll(".act button")[1].onclick = () => el.remove();
+    items.appendChild(el);
+  });
+}
+
+function adopt(it, el) {
+  outline.value = outline.value.replace(/\s+$/, "") + `\n    ${it.no} ${it.body}【已确认】`;
+  localStorage.setItem("inside.outline", outline.value);
+  el.classList.add("gone");
+  setTimeout(() => el.remove(), 400);
+  setOk(`已把 ${it.no} 写回用户输入区（【已确认】）`);
+}
+
+$("export").onclick = () => {
+  const blob = new Blob([outline.value + "\n"], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "inside-纲要.md";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+$("reset").onclick = () => {
+  if (confirm("清空用户输入区？")) { outline.value = ""; localStorage.removeItem("inside.outline"); items.innerHTML = '<div class="empty">已清空。</div>'; $("next").textContent = ""; }
+};
+</script>
+</body>
+</html>
