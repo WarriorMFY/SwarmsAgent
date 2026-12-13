@@ -7,6 +7,9 @@ LLM 的 command 都由前端携带的完整纲要现场拼出，状态（【已�
     python agent.py                 # http://127.0.0.1:8799
     python agent.py --port 9000     # 换端口
     python agent.py --effort none   # 默认关思考（实测 deepseek-flash 只有 none 真生效）
+
+界面两个动作共用同一套无状态单发：`POST /api/inspire` 续写新条目，`POST /api/complete`
+是用户输入区的右键「补全」——只把光标所处的第 N 行正文补完，其余行仅作上下文。
 """
 
 from __future__ import annotations
@@ -33,6 +36,11 @@ INDEX_RE = re.compile(r"^\s*(\d+(?:\.\d+)*)\s*[.、]?\s*\S", re.M)
 ITEM_RE = re.compile(
     r"^\s*(?:[-*•]\s*)?(?P<no>\d+(?:\.\d+)*)\s*[.、]?\s*"
     r"[【\[]?(?P<dir>横向|纵向|反向)[】\]]?\s*[】\]]?\s*[:：]?\s*(?P<body>.+)$"
+)
+MARK_RE = re.compile(r"[【\[]\s*(?:已确认|待确认)\s*[】\]]")
+PREFIX_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?\d+(?:\.\d+)*\s*[.、]?\s*"
+    r"(?:[【\[]?(?:横向|纵向|反向)[】\]]?\s*[】\]]?\s*[:：]?\s*)?"
 )
 
 _llm_cache: dict[str, object] = {}
@@ -78,6 +86,46 @@ def next_index(outline: str) -> str:
     return f"{head}.{int(tail) + 1}" if head else str(int(tail) + 1)
 
 
+def build_complete_prompt(outline: str, line_no: int, focus: str | None = None) -> tuple[str, str]:
+    """右键「补全」用：只针对第 line_no 行（0 基）要正文，其余行仅作上下文。
+
+    focus 不为 None 时表示只补行内那一段（例如双引号内部），而不是整行。
+    """
+    lines = outline.splitlines()
+    line = lines[line_no] if 0 <= line_no < len(lines) else ""
+    target = line if focus is None else focus
+    scope = "" if focus is None else "中引号括住的那一段（引号外面的字不要动）"
+    prompt = f"""你在补全一份正在生长的纲要，方括号是条目的状态标记。整份纲要如下，补全结果不要与其它条目重复。
+
+【纲要·用户输入区】
+{outline.strip() or "（空）"}
+
+现在请只补全第 {line_no + 1} 行{scope}：
+{target or "（空）"}
+
+输出规则（违反任一条即作废）：
+1. 只输出要补的文字；编号、方向、【已确认】这类标记以及外层的引号都不是正文，不要再写
+2. 要补的文字若已有内容，只输出它后面还要接的那部分，不要重复原有文字
+3. 要补的文字若还是空的，就直接写出它应有的内容，不要以连接标点开头
+4. 不超过 40 字，一句话，不解释、不举例
+5. 只输出一行，不要标题、前言、总结"""
+    return prompt, target
+
+
+def clean_body(text: str) -> str:
+    """把模型返回的第一行正文洗干净：去掉编号/方向/状态标记与多余符号。"""
+    for raw in text.splitlines():
+        line = re.sub(r"^\s*[-*\u2022]+\s*", "", raw.replace("**", "")).strip()
+        if not line:
+            continue
+        line = PREFIX_RE.sub("", line)
+        line = MARK_RE.sub("", line).strip().strip("【】[]").strip()
+        line = re.sub(r"^[:：]\s*", "：", line)  # 开头连接标点统一成全角冒号，不留半角尾空格
+        if line:
+            return line
+    return ""
+
+
 def build_prompt(outline: str, count: int, dirs: list[str], effort: str) -> str:
     """把「用户输入区」拼成这一轮唯一的 command。"""
     picked = [d for d in DIRECTIONS if d in dirs] or ["横向"]
@@ -120,6 +168,27 @@ def parse_items(text: str, fallback_dir: str = "横向") -> list[dict]:
     return items
 
 
+def complete(outline: str, line_no: int, effort: str, focus: str | None = None) -> dict:
+    """右键「补全」：把光标那一行的正文补完，同样一次采样、服务端不存状态。"""
+    prompt, target = build_complete_prompt(outline, line_no, focus)
+    llm = get_llm(effort)
+    prev = dict(getattr(llm, "usage", None) or {})
+    started = time.time()
+    resp = llm.run(messages=[{"role": "user", "content": prompt}])
+    answer, reasoning, usage = extract_answer(resp)
+    if "note" in usage:
+        usage = usage_since(llm, prev)
+    return {
+        "prompt": prompt,
+        "target": target,
+        "answer": answer,
+        "body": clean_body(answer),
+        "reasoning": reasoning,
+        "usage": usage,
+        "elapsed": round(time.time() - started, 2),
+    }
+
+
 def extract_answer(resp) -> tuple[str, str, dict]:
     """三种返回形态都要接住：dict（开思考）、str（关思考）、以及 swarms 兜底。"""
     if isinstance(resp, str):
@@ -140,6 +209,18 @@ def extract_answer(resp) -> tuple[str, str, dict]:
     )
 
 
+def usage_since(llm, prev: dict) -> dict:
+    """关思考时只回字符串，就从包装器上的累计 usage 取差值当本轮账。"""
+    u = getattr(llm, "usage", None) or {}
+    delta = lambda k: (u.get(k) or 0) - (prev.get(k) or 0)
+    return {
+        "prompt_tokens": delta("input_tokens"),
+        "completion_tokens": delta("output_tokens"),
+        "reasoning_tokens": delta("reasoning_tokens"),
+        "finish": "stop",
+    }
+
+
 def inspire(outline: str, count: int, dirs: list[str], effort: str) -> dict:
     prompt = build_prompt(outline, count, dirs, effort)
     llm = get_llm(effort)
@@ -147,15 +228,8 @@ def inspire(outline: str, count: int, dirs: list[str], effort: str) -> dict:
     started = time.time()
     resp = llm.run(messages=[{"role": "user", "content": prompt}])
     answer, reasoning, usage = extract_answer(resp)
-    if "note" in usage:  # 关思考时只回字符串，从包装器上的累计 usage 兜底取账
-        u = getattr(llm, "usage", None) or {}
-        delta = lambda k: (u.get(k) or 0) - (prev.get(k) or 0)
-        usage = {
-            "prompt_tokens": delta("input_tokens"),
-            "completion_tokens": delta("output_tokens"),
-            "reasoning_tokens": delta("reasoning_tokens"),
-            "finish": "stop",
-        }
+    if "note" in usage:
+        usage = usage_since(llm, prev)
     return {
         "prompt": prompt,
         "answer": answer,
@@ -189,17 +263,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/api/inspire":
+        if self.path not in ("/api/inspire", "/api/complete"):
             self._json(404, {"error": "not found"})
             return
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or b"{}"))
-            result = inspire(
-                str(body.get("outline", "")),
-                max(1, min(8, int(body.get("count") or DEFAULT_COUNT))),
-                list(body.get("dirs") or ["横向"]),
-                str(body.get("effort", DEFAULT_EFFORT)),
-            )
+            effort = str(body.get("effort", DEFAULT_EFFORT))
+            if self.path == "/api/inspire":
+                result = inspire(
+                    str(body.get("outline", "")),
+                    max(1, min(8, int(body.get("count") or DEFAULT_COUNT))),
+                    list(body.get("dirs") or ["横向"]),
+                    effort,
+                )
+            else:
+                line_no = int(body.get("line") or 0)
+                headings = str(body.get("outline", "")).splitlines()
+                if not (0 <= line_no < len(headings)):
+                    raise ValueError(f"行号越界：{line_no}")
+                result = complete(str(body.get("outline", "")), line_no, effort, None if body.get("focus") is None else str(body.get("focus")))
             self._json(200, result)
         except Exception as exc:  # 前端要能看到失败原因，而不是转圈
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})

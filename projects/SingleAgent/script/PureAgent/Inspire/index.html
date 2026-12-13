@@ -1,0 +1,621 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Inside · 灵感启发</title>
+<style>
+  :root {
+    --bg:#f1e8d9; --pan:#fbf6ec; --paper:#fffdf6; --line:#e4d7c2; --line2:#f0e6d6;
+    --fg:#3d3529; --dim:#8a7c67; --acc:#b0762f; --acc-soft:#f2ddbe;
+    --user-c:#3d3529; --ai-c:#7a5122;
+    --ok:#5f7a4a; --warn:#a9682c; --red:#a9503f;
+    --shadow:0 1px 2px rgba(96,74,44,.05), 0 8px 24px rgba(96,74,44,.06);
+  }
+  * { box-sizing:border-box; }
+  body {
+    margin:0; height:100vh; display:flex; flex-direction:column; color:var(--fg);
+    font:14px/1.75 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    background:
+      radial-gradient(1100px 520px at 18% -12%, #fdf8ee 0%, rgba(253,248,238,0) 62%),
+      linear-gradient(160deg,#f4ecdd,#f0e7d6 58%,#ece2d0);
+  }
+  ::selection { background:#f3dbb8; }
+  ::-webkit-scrollbar { width:10px; height:10px; }
+  ::-webkit-scrollbar-thumb { background:#e0d2bb; border:3px solid transparent; border-radius:10px; background-clip:content-box; }
+  ::-webkit-scrollbar-thumb:hover { background:#cfbda1; border:3px solid transparent; background-clip:content-box; }
+
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:8px 14px; padding:12px 20px; border-bottom:1px solid var(--line); background:rgba(255,252,246,.62); }
+  header h1 { font-size:15px; margin:0; font-weight:600; letter-spacing:.3px; }
+  header h1 span { color:var(--dim); font-weight:400; font-size:12px; margin-left:7px; }
+  #meta { margin-left:auto; color:var(--dim); font-size:11.5px; font-family:"Consolas",monospace; }
+
+  button { font:inherit; background:var(--pan); color:var(--fg); border:1px solid var(--line); border-radius:9px; padding:6px 13px; cursor:pointer; transition:background .15s,border-color .15s,transform .05s; }
+  button:hover { background:#fff; border-color:#d9c8ad; }
+  button:active { transform:translateY(1px); }
+  button.primary { background:linear-gradient(#c98a45,#b0762f); border-color:#a76c28; color:#fffaf2; font-weight:600; box-shadow:0 2px 8px rgba(176,118,47,.22); }
+  button.primary:hover { background:linear-gradient(#d0914b,#b87c34); }
+  button.primary:disabled { opacity:.55; cursor:progress; box-shadow:none; }
+  button.ghost { background:transparent; }
+  button.sm { padding:2px 10px; font-size:11.5px; }
+
+  .shell { flex:1; display:flex; min-height:0; }
+
+  /* ——— 左侧：文件资源管理器 ——— */
+  aside.tree { flex:0 0 234px; min-height:0; display:flex; flex-direction:column; border-right:1px solid var(--line); background:linear-gradient(180deg,rgba(255,253,247,.72),rgba(248,241,230,.48)); }
+  .tree-hd { display:flex; align-items:center; gap:8px; padding:13px 14px 9px; font-size:12px; color:var(--dim); }
+  .tree-hd b { font-weight:600; color:#7b6d59; letter-spacing:.4px; }
+  .tree-hd .cnt { background:var(--acc-soft); color:#8a5f26; border-radius:20px; padding:0 7px; font:11px/1.7 "Consolas",monospace; }
+  .tree-hd button { margin-left:auto; padding:1px 9px 3px; border-radius:8px; font-size:15px; line-height:1.2; }
+  .tree-list { flex:1; overflow:auto; padding:2px 10px 10px; display:flex; flex-direction:column; gap:3px; }
+  .file { display:flex; align-items:center; gap:9px; padding:8px 9px; border:1px solid transparent; border-radius:9px; cursor:pointer; color:#6d6151; }
+  .file:hover { background:#fdf8ee; border-color:var(--line2); }
+  .file.on { background:#fff8e9; border-color:#ead9bd; box-shadow:inset 2px 0 0 var(--acc); color:var(--fg); }
+  .file .ico { flex:0 0 11px; height:13px; border:1.6px solid currentColor; border-radius:2px; opacity:.5; position:relative; }
+  .file.on .ico { opacity:.8; }
+  .file .ico::after { content:""; position:absolute; right:-1.6px; top:-1.6px; width:5px; height:5px; background:#fdf8ee; border-left:1.6px solid currentColor; border-bottom:1.6px solid currentColor; }
+  .file.on .ico::after { background:#fff8e9; }
+  .file .fm { min-width:0; display:flex; flex-direction:column; }
+  .file .fm b { font-size:12.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .file .fm i { font-style:normal; font-size:10.5px; color:var(--dim); font-family:"Consolas",monospace; }
+  .file .del { margin-left:auto; padding:0 5px; border:0; background:transparent; color:var(--dim); opacity:0; font-size:14px; border-radius:6px; }
+  .file:hover .del { opacity:1; }
+  .file .del:hover { color:var(--red); background:#f8e9e4; }
+  .tree-ft { padding:9px 14px 12px; font-size:11px; line-height:1.7; color:#9c8f7b; border-top:1px solid var(--line2); }
+
+  /* ——— 中间：用户输入区（居中） ——— */
+  main { flex:1; min-width:0; display:flex; justify-content:center; padding:16px 22px; }
+  .pane { background:var(--pan); border:1px solid var(--line); border-radius:14px; box-shadow:var(--shadow); }
+  .editor { width:100%; max-width:880px; display:flex; flex-direction:column; min-height:0; padding:14px 16px; }
+  .pane-hd { display:flex; align-items:baseline; gap:10px; margin-bottom:10px; font-size:12.5px; font-weight:600; letter-spacing:.4px; color:#6b5e4c; }
+  .pane-hd .hint { color:var(--dim); font-weight:400; font-size:11.5px; letter-spacing:0; }
+  /* 编辑区：textarea 在下、高亮层在上，两层同排版同字号才能对得上 */
+  .edit-wrap { position:relative; flex:1; min-height:0; background:var(--paper); border:1px solid var(--line2); border-radius:10px; }
+  .edit-wrap:focus-within { border-color:#dcc7a6; box-shadow:0 0 0 3px rgba(176,118,47,.10); }
+  .editor textarea, .hl { padding:16px 18px; font:15px/1.95 "Segoe UI","Microsoft YaHei",sans-serif; letter-spacing:.2px; white-space:pre-wrap; word-break:break-word; }
+  .editor textarea { position:absolute; inset:0; width:100%; height:100%; resize:none; background:transparent; color:var(--fg); border:0; border-radius:10px; caret-color:var(--fg); overflow-y:scroll; }
+  .editor textarea:focus { outline:none; box-shadow:none; border:0; }
+  .hl { position:absolute; top:0; bottom:0; left:0; right:10px; margin:0; max-height:none; overflow:hidden; pointer-events:none; border:0; background:transparent; color:var(--user-c); }
+  .hl > div { min-height:1.95em; border-radius:5px; }  /* 一行一个块，行高与 textarea 对齐 */
+  /* 模型应答：浅暖底 + 左侧色条 + 转深赭，不用加粗也一眼能分辨 */
+  .hl > div.ai { color:var(--ai-c); background:rgba(216,164,99,.16); box-shadow:inset 2px 0 0 #d09a52; }
+  body.diff .editor textarea { color:transparent; }       /* 开着区分显示时，字由高亮层显示 */
+  body.diff.ime .editor textarea { color:var(--fg); }     /* 输入法组字期间先让 textarea 自己显示 */
+  body.diff.ime .hl { opacity:0; }
+  input:focus, select:focus { outline:none; border-color:#dcc7a6; box-shadow:0 0 0 3px rgba(176,118,47,.10); }
+  .bar { display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding-top:12px; }
+  .bar label { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--dim); }
+  input[type=number], select { font:inherit; font-size:12.5px; background:var(--paper); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:5px 8px; }
+  input[type=number] { width:56px; }
+  input[type=checkbox] { accent-color:var(--acc); }
+
+  /* ——— 右侧：模型启发区（默认折叠） ——— */
+  .insp { display:none; flex-direction:column; min-height:0; flex:0 0 400px; max-width:400px; margin:16px 18px 16px 0; padding:14px; }
+  .insp.open { display:flex; }
+  .insp .pane-hd { margin-bottom:10px; }
+  .insp .pane-hd .hint { margin-left:auto; font-family:"Consolas",monospace; }
+  .items { flex:1; overflow:auto; display:flex; flex-direction:column; gap:8px; }
+  .empty { color:var(--dim); font-size:12.5px; padding:18px 4px; line-height:1.8; }
+  .item { display:flex; align-items:flex-start; gap:9px; padding:10px 12px; background:var(--paper); border:1px solid var(--line2); border-left:3px solid var(--acc); border-radius:10px; }
+  .item.纵向 { border-left-color:#c08a3e; }
+  .item.反向 { border-left-color:var(--red); }
+  .item .no { min-width:46px; color:var(--dim); font:11.5px/1.9 "Consolas",monospace; }
+  .item .tag { padding:1px 7px; border-radius:20px; background:#f3ead9; color:#8a7256; font-size:10.5px; }
+  .item .body { flex:1; font-size:13.5px; }
+  .item .act { display:flex; gap:6px; }
+  .item .act button { padding:2px 9px; font-size:11.5px; border-radius:7px; }
+  .item.gone { opacity:.35; text-decoration:line-through; }
+  details { margin-top:10px; padding-top:8px; border-top:1px solid var(--line2); }
+  summary { cursor:pointer; font-size:11.5px; color:var(--dim); }
+  pre { margin:8px 0 0; background:#fdfaf2; border:1px solid var(--line2); border-radius:9px; padding:10px; font:11.5px/1.7 "Consolas","Microsoft YaHei",monospace; white-space:pre-wrap; word-break:break-all; max-height:200px; overflow:auto; color:#6a5f4f; }
+
+  footer { padding:8px 20px; border-top:1px solid var(--line); background:rgba(255,252,246,.62); color:var(--dim); font:11.5px/1.6 "Consolas",monospace; }
+  footer.ok { color:var(--ok); }
+  footer.err { color:var(--red); }
+
+  #ctx { position:fixed; z-index:30; display:none; min-width:200px; background:#fffdf7; border:1px solid var(--line); border-radius:10px; padding:4px; box-shadow:0 12px 30px rgba(96,74,44,.18); }
+  #ctx button { display:flex; align-items:baseline; gap:8px; width:100%; text-align:left; background:none; border:0; border-radius:7px; padding:7px 10px; font-size:13px; color:var(--fg); }
+  #ctx button:hover:not(:disabled) { background:#f7edda; }
+  #ctx button:disabled { color:var(--dim); cursor:not-allowed; }
+  #ctx .sub { margin-left:auto; max-width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); font:11px "Consolas",monospace; }
+
+  @media (max-width: 960px) {
+    aside.tree { flex-basis:184px; }
+    .insp { flex-basis:320px; max-width:320px; }
+    .editor { max-width:none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Inside<span>PureAgent · 灵感启发</span></h1>
+  <div id="meta">连接中…</div>
+  <button id="toggleInspire" class="ghost sm">模型启发区</button>
+</header>
+
+<div class="shell">
+  <aside class="tree">
+    <div class="tree-hd">
+      <b>思维互动数据</b><span class="cnt" id="filecount">0</span>
+      <button id="newfile" title="新建一份思维互动数据">+</button>
+    </div>
+    <div class="tree-list" id="filelist"></div>
+    <div class="tree-ft">每份文件都是一次思维互动<br>只存本机浏览器</div>
+  </aside>
+
+  <main>
+    <section class="editor pane">
+      <div class="pane-hd">
+        <span>思维互动区</span>
+        <span class="hint">整段即本轮 command，服务端不存状态 · 右键或 Tab+Tab 补全当前条目，光标在双引号里则只补引号内</span>
+      </div>
+      <div class="edit-wrap">
+        <textarea id="outline" spellcheck="false"></textarea>
+        <pre id="hl" class="hl" aria-hidden="true"></pre>
+      </div>
+      <div class="bar">
+        <label title="模型写回的行：浅底 + 左侧色条；其余是你自己写的"><input type="checkbox" id="differ" checked>区分显示</label>
+        <label>条数 <input type="number" id="count" min="1" max="8" value="3"></label>
+        <label><input type="checkbox" class="dir" value="横向" checked>横向</label>
+        <label><input type="checkbox" class="dir" value="纵向">纵向</label>
+        <label><input type="checkbox" class="dir" value="反向">反向</label>
+        <label>思考 <select id="effort"></select></label>
+        <button id="go" class="primary">继续启发</button>
+        <button id="export">导出 md</button>
+        <button id="reset">清空</button>
+      </div>
+    </section>
+  </main>
+
+  <aside class="insp pane" id="insp">
+    <div class="pane-hd">
+      <span>模型启发区</span><span class="hint" id="next"></span>
+      <button id="inspClose" class="ghost sm" title="收起">收起</button>
+    </div>
+    <div id="items" class="items"><div class="empty">点「继续启发」，候选条目落在这里；采纳的会写回用户输入区并标【已确认】。</div></div>
+    <details id="rawbox">
+      <summary>本轮 command 与思考过程</summary>
+      <pre id="prompt">（尚未发起）</pre>
+      <pre id="reason">（无思考内容）</pre>
+    </details>
+  </aside>
+</div>
+
+<footer id="status">待命</footer>
+<div id="ctx"></div>
+
+<script>
+const SEED = `1.智能体开发指南纲要
+    1.1 单Agent应用 = LLM + Tool + Prompt，适配具体场景【已确认】
+    1.2 提示词工程：好提示词是在采样 llmdata 里已有能力，提示词是向导不是老师【已确认】`;
+
+const $ = (id) => document.getElementById(id);
+const outline = $("outline"), items = $("items"), status = $("status"), insp = $("insp");
+
+// ——— 区分显示：模型写回的行加粗（textarea 上叠一层同排版高亮层，字由上层画）———
+const hl = $("hl"), differ = $("differ");
+const AIMARK = /[【\[]\s*(?:已确认|待确认)\s*[】\]]/;  // 模型写回的行以【已确认】/【待确认】收尾
+
+differ.checked = localStorage.getItem("inside.differ") !== "0";
+
+function paintHL() {
+  const on = differ.checked;
+  document.body.classList.toggle("diff", on);
+  if (!on) { hl.innerHTML = ""; return; }
+  const f = cur();
+  const aiSet = new Set((f && f.ai) || []);  // 模型补全写回的行（文本不变，只记指纹）
+  const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  hl.innerHTML = outline.value.split("\n").map((ln) =>
+    `<div class="${AIMARK.test(ln) || aiSet.has(ln) ? "ai" : "me"}">${esc(ln) || " "}</div>`
+  ).join("");
+  hl.scrollTop = outline.scrollTop;
+}
+
+// 记下模型写回的那行文本，下次渲染就知道它是「应答」；行被改过就不匹配，自然退回普通样式
+function markAI(line) {
+  const f = cur();
+  if (!f || !line) return;
+  if (!Array.isArray(f.ai)) f.ai = [];
+  if (!f.ai.includes(line)) f.ai.push(line);
+  if (f.ai.length > 600) f.ai.shift();
+  persist();  // 自己落盘，不依赖调用方随后是否 saveCurrent
+}
+
+function syncHL() { paintHL(); }  // 不用 rAF：后台标签页里 rAF 不跑，高亮层会与文本脱节
+
+differ.addEventListener("change", () => {
+  localStorage.setItem("inside.differ", differ.checked ? "1" : "0");
+  paintHL();
+  outline.focus();
+});
+outline.addEventListener("scroll", () => { hl.scrollTop = outline.scrollTop; });
+outline.addEventListener("compositionstart", () => document.body.classList.add("ime"));  // 组字期间交回 textarea 显示
+outline.addEventListener("compositionend", () => { document.body.classList.remove("ime"); syncHL(); });
+window.addEventListener("resize", syncHL);
+
+// ——— 思维互动数据（左侧文件资源管理器）：一份文件 = 一段纲要，只存本机 ———
+const FKEY = "inside.files", CKEY = "inside.current";
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+const stamp = (t) => { const d = new Date(t || Date.now()), p = (n) => String(n).padStart(2, "0"); return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+const rowsOf = (t) => (t ? t.split("\n").length : 0);
+
+function fileTitle(t) {
+  const first = (t.split("\n").find((l) => l.trim()) || "").trim();
+  return first.replace(/^\d+(?:\.\d+)*\s*[.、]?\s*/, "").slice(0, 16) || "未命名思维";
+}
+
+let files = [];
+try { files = JSON.parse(localStorage.getItem(FKEY) || "[]"); } catch (e) { files = []; }
+let curId = localStorage.getItem(CKEY) || "";
+if (!files.length) {  // 旧版本只存一段纲要，这里收编成第一份文件
+  const legacy = localStorage.getItem("inside.outline");
+  files = [{ id: uid(), text: legacy == null ? SEED : legacy, at: Date.now() }];
+  localStorage.removeItem("inside.outline");
+}
+if (!files.some((f) => f.id === curId)) curId = files[0].id;
+
+const cur = () => files.find((f) => f.id === curId);
+function persist() { localStorage.setItem(FKEY, JSON.stringify(files)); localStorage.setItem(CKEY, curId); }
+function saveCurrent(quiet) {
+  const f = cur();
+  if (!f) return;
+  f.text = outline.value;
+  f.at = Date.now();
+  persist();
+  syncHL();
+  if (!quiet) renderTree();
+}
+
+function renderTree() {
+  const box = $("filelist");
+  box.innerHTML = "";
+  files.forEach((f) => {
+    const el = document.createElement("div");
+    el.className = "file" + (f.id === curId ? " on" : "");
+    el.innerHTML = '<span class="ico"></span><span class="fm"><b></b><i></i></span><button class="del" title="删除">×</button>';
+    el.querySelector("b").textContent = fileTitle(f.text);  // 文件名跟随首行标题，走 textContent 不拼 HTML
+    el.querySelector("i").textContent = `${rowsOf(f.text)} 行 · ${stamp(f.at)}`;
+    el.onclick = (e) => { if (e.target.closest(".del")) return; openFile(f.id); };
+    el.querySelector(".del").onclick = (e) => { e.stopPropagation(); delFile(f.id); };
+    box.appendChild(el);
+  });
+  $("filecount").textContent = files.length;
+}
+
+function resetHistory() { hist.list = []; hist.at = -1; hist.last = 0; }
+
+function openFile(id) {
+  if (id === curId) { outline.focus(); return; }
+  saveCurrent(true);
+  curId = id;
+  persist();
+  outline.value = cur() ? cur().text : "";
+  resetHistory();
+  pushSnap(false);
+  renderTree();
+  syncHL();
+  outline.focus();
+}
+
+function newFile() {
+  saveCurrent(true);
+  const f = { id: uid(), text: "", at: Date.now() };
+  files.unshift(f);
+  curId = f.id;
+  persist();
+  outline.value = "";
+  resetHistory();
+  pushSnap(false);
+  renderTree();
+  syncHL();
+  outline.focus();
+  setOk("已新建一份思维互动数据");
+}
+
+function delFile(id) {
+  if (!confirm("删除这份思维互动数据？")) return;
+  files = files.filter((f) => f.id !== id);
+  if (!files.length) files.push({ id: uid(), text: "", at: Date.now() });
+  if (curId === id) {
+    curId = files[0].id;
+    outline.value = cur().text;
+    resetHistory();
+    pushSnap(false);
+    syncHL();
+  }
+  persist();
+  renderTree();
+  setOk("已删除一份思维互动数据");
+}
+
+// ——— Ctrl+Z 撤回 / Ctrl+Y 重做：补全、采纳是直接改 value，不进浏览器原生撤回栈，所以自己存快照
+const HIST_MAX = 200;
+const hist = { list: [], at: -1, last: 0 };
+
+function snapNow() { return { v: outline.value, s: outline.selectionStart, e: outline.selectionEnd }; }
+
+function pushSnap(merge) {
+  const cur0 = snapNow();
+  const top = hist.list[hist.at];
+  if (top && top.v === cur0.v) { hist.list[hist.at] = cur0; return; }  // 只是挪了光标，不算一步
+  if (merge && top && Date.now() - hist.last < 600) {
+    hist.list[hist.at] = cur0;  // 连续打字并成一步，撤回手感接近原生
+    hist.last = Date.now();
+  } else {
+    hist.list = hist.list.slice(0, hist.at + 1);  // 新动作截掉重做分支
+    hist.list.push(cur0);
+    if (hist.list.length > HIST_MAX) hist.list.shift();
+    hist.at = hist.list.length - 1;
+    hist.last = merge ? Date.now() : 0;  // 程序化写回后，下一次打字必开新快照
+  }
+}
+
+function applySnap(s) {
+  outline.value = s.v;
+  outline.focus();
+  outline.setSelectionRange(s.s, s.e);
+  saveCurrent(true);
+  hist.last = 0;
+}
+
+function undo() {
+  if (hist.at <= 0) return setOk("没有可撤回的操作");
+  hist.at -= 1;
+  applySnap(hist.list[hist.at]);
+}
+
+function redo() {
+  if (hist.at >= hist.list.length - 1) return setOk("没有可重做的操作");
+  hist.at += 1;
+  applySnap(hist.list[hist.at]);
+}
+
+outline.value = cur() ? cur().text : "";
+pushSnap(false);
+paintHL();
+
+let treeTimer = null;
+outline.addEventListener("input", (e) => {
+  saveCurrent(true);
+  if (!e.isComposing) pushSnap(true);  // 输入法组字的中间态不记快照
+  clearTimeout(treeTimer);
+  treeTimer = setTimeout(renderTree, 400);  // 文件名/行数跟着首行变，防抖刷新列表
+});
+
+document.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+  const aim = e.target;
+  if (aim !== outline && aim instanceof HTMLElement && aim.closest("input, select, textarea")) return;  // 不抢数字框/下拉框的撤回
+  if (k === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
+  else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); redo(); }
+});
+
+$("newfile").onclick = newFile;
+renderTree();
+
+// ——— 模型启发区：默认折叠，点按钮或跑一次启发才展开 ———
+function showInspire(on) {
+  insp.classList.toggle("open", on);
+  $("toggleInspire").textContent = on ? "收起启发区" : "模型启发区";
+}
+$("toggleInspire").onclick = () => showInspire(!insp.classList.contains("open"));
+$("inspClose").onclick = () => showInspire(false);
+
+const LABEL = { "": "默认（thinking + high）", low: "low", high: "high", max: "max", none: "none（关思考）" };
+
+fetch("/api/meta").then(r => r.json()).then(m => {
+  $("meta").textContent = `model=${m.model}  max_tokens=${m.max_tokens}  无状态单发`;
+  $("effort").innerHTML = m.efforts.map(e => `<option value="${e}">${LABEL[e] || e}</option>`).join("");
+  $("effort").value = m.default_effort || "";
+}).catch(e => setErr("读 /api/meta 失败：" + e));
+
+function setErr(msg) { status.className = "err"; status.textContent = msg; }
+function setOk(msg) { status.className = "ok"; status.textContent = msg; }
+
+$("go").onclick = async () => {
+  const btn = $("go");
+  const dirs = [...document.querySelectorAll(".dir:checked")].map(c => c.value);
+  if (!dirs.length) return setErr("至少勾一个方向。");
+  showInspire(true);
+  btn.disabled = true;
+  setOk("采样中…（思考模式下这一步可能要十几秒）");
+  items.innerHTML = '<div class="empty">等待模型返回…</div>';
+  try {
+    const res = await fetch("/api/inspire", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outline: outline.value, count: +$("count").value, dirs, effort: $("effort").value })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    $("prompt").textContent = data.prompt;
+    $("reason").textContent = data.reasoning || "（本轮无 reasoning_content）";
+    $("next").textContent = `下一编号 ${data.next} · ${data.items.length} 条`;
+    render(data.items);
+    const u = data.usage || {};
+    setOk(`in=${u.prompt_tokens ?? "?"}  out=${u.completion_tokens ?? "?"}  reasoning=${u.reasoning_tokens ?? "0"}  finish=${u.finish ?? "?"}  用时=${data.elapsed}s`);
+  } catch (e) {
+    setErr("失败：" + e.message);
+    items.innerHTML = '<div class="empty">本轮无结果，见底部错误。</div>';
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+function render(list) {
+  if (!list.length) { items.innerHTML = '<div class="empty">模型没按契约输出（一行「编号 [方向] 正文」）。试试换方向或切回默认思考档。</div>'; return; }
+  items.innerHTML = "";
+  list.forEach(it => {
+    const el = document.createElement("div");
+    el.className = "item " + it.dir;
+    el.innerHTML = `<span class="no">${it.no}</span><span class="tag">${it.dir}</span><span class="body"></span>
+      <span class="act"><button class="ok">采纳</button><button>丢弃</button></span>`;
+    el.querySelector(".body").textContent = it.body;
+    el.querySelector(".ok").onclick = () => adopt(it, el);
+    el.querySelectorAll(".act button")[1].onclick = () => el.remove();
+    items.appendChild(el);
+  });
+}
+
+function adopt(it, el) {
+  const row = `    ${it.no} ${it.body}【已确认】`;
+  outline.value = outline.value.replace(/\s+$/, "") + `\n${row}`;
+  markAI(row);
+  saveCurrent();
+  pushSnap(false);
+  el.classList.add("gone");
+  setTimeout(() => el.remove(), 400);
+  setOk(`已把 ${it.no} 写回用户输入区（【已确认】）`);
+}
+
+// ——— 用户输入区右键「补全」：只把光标那一行补完，仍是一次无状态单发 ———
+// 补全不用下拉框的思考档：补一句正文走 none 更快更稳，思考档交给「继续启发」
+const COMPLETE_EFFORT = "none";
+const ctx = $("ctx");
+let ctxBusy = false;
+
+function lineAt(pos) {
+  const text = outline.value;
+  const start = text.lastIndexOf("\n", pos - 1) + 1;
+  let end = text.indexOf("\n", pos);
+  if (end < 0) end = text.length;
+  return { index: text.slice(0, start).split("\n").length - 1, no: (text.slice(start, end).match(/^\s*(\d+(?:\.\d+)*)/) || [])[1], start, end, text: text.slice(start, end) };
+}
+
+function hideCtx() { ctx.style.display = "none"; }
+
+// 光标落在同一行的双引号之间时返回这一对引号（支持 "..." 与 “...”），索引相对行首
+function quoteAt(line, caret) {
+  const stack = [], pairs = [];
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i], top = stack[stack.length - 1];
+    if (top && ch === top.close) { stack.pop(); pairs.push({ start: top.i, end: i }); }
+    else if (ch === '"' || ch === "“") stack.push({ i, close: ch === '"' ? '"' : "”" });
+  }
+  const hit = pairs.find((p) => p.start < caret && caret <= p.end);  // 光标在两个引号之间（含闭引号前）
+  return hit ? { start: hit.start, end: hit.end, inner: line.slice(hit.start + 1, hit.end) } : null;
+}
+
+outline.addEventListener("contextmenu", (ev) => {
+  ev.preventDefault();
+  const span = lineAt(outline.selectionStart);
+  const q = quoteAt(span.text, outline.selectionStart - span.start);
+  const label = span.text.replace(/^\s*\d+(?:\.\d+)*\s*[.、]?\s*/, "").replace(/[【\[]\s*(?:已确认|待确认)\s*[】\]]/g, "").trim();
+  ctx.innerHTML = '<button id="ctxComplete"><span>补全</span><span class="sub"></span></button>';
+  const btn = $("ctxComplete");
+  const sub = q ? `${span.no ? span.no + " · " : ""}引号内` : `${span.no} · ${label || "待写正文"}`;
+  btn.querySelector(".sub").textContent = span.no || q ? sub : "先写个编号";  // textContent 拼用户原文，不经 innerHTML
+  if (span.no || q) btn.onclick = () => { hideCtx(); completeLine(span); };
+  else btn.disabled = true;
+  ctx.style.display = "block";
+  ctx.style.left = Math.min(ev.clientX, innerWidth - ctx.offsetWidth - 8) + "px";
+  ctx.style.top = Math.min(ev.clientY, innerHeight - ctx.offsetHeight - 8) + "px";
+});
+
+document.addEventListener("mousedown", (e) => { if (!ctx.contains(e.target)) hideCtx(); tabAt = 0; tabUndo = null; });
+document.addEventListener("scroll", hideCtx, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideCtx(); });
+window.addEventListener("resize", hideCtx);
+window.addEventListener("blur", hideCtx);
+
+// ——— Tab+Tab 触发补全：单次 Tab 仍是 4 空格缩进，连按两次才走补全（纯键盘可用）
+const TAB_GAP = 400;
+let tabAt = 0;
+let tabUndo = null;  // 上一次 Tab 插入的缩进，双击 Tab 时要先撑掉，免得整行重建多出一层缩进
+
+outline.addEventListener("keydown", (e) => {
+  if (e.key !== "Tab") { tabAt = 0; tabUndo = null; return; }  // 中间打了别的键，连击窗口作废
+  if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;  // Shift+Tab 依旧留给浏览器反向移焦点
+  e.preventDefault();
+  const now = Date.now();
+  if (tabAt && now - tabAt < TAB_GAP) {
+    tabAt = 0;
+    if (tabUndo) {
+      outline.value = outline.value.slice(0, tabUndo.pos) + outline.value.slice(tabUndo.pos + tabUndo.len);
+      outline.setSelectionRange(tabUndo.pos, tabUndo.pos);
+      tabUndo = null;
+      saveCurrent(true);
+      pushSnap(false);
+    }
+    hideCtx();
+    completeLine(lineAt(outline.selectionStart));  // 编号/引号的判定交给 completeLine
+    return;
+  }
+  tabAt = now;
+  const pos = outline.selectionStart;
+  if (outline.selectionEnd !== pos) return;  // 有选区时不插入缩进，只记这一次 Tab
+  outline.value = outline.value.slice(0, pos) + "    " + outline.value.slice(pos);
+  outline.setSelectionRange(pos + 4, pos + 4);
+  tabUndo = { pos, len: 4 };
+  saveCurrent(true);
+  pushSnap(false);
+});
+
+async function completeLine(span) {
+  if (ctxBusy) return;
+  const q = quoteAt(span.text, outline.selectionStart - span.start);
+  if (!span.no && !q) return setErr("这一行既没编号、光标也不在双引号里：停到「1.1」或一对引号之间再试。");
+  ctxBusy = true;
+  const indent = span.text.match(/^\s*/)[0];
+  const mark = (span.text.match(/[【\[]\s*(?:已确认|待确认)\s*[】\]]/) || [""])[0];
+  // 引号内：只把引号里的字当作待补内容，引号外的字不参与
+  const has = q ? q.inner.trim() : span.text.replace(/^\s*\d+(?:\.\d+)*\s*[.、]?\s*/, "").replace(mark, "").trim();
+  setOk(`补全 ${span.no || "引号内"} 中…`);
+  try {
+    const res = await fetch("/api/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outline: outline.value, line: span.index, effort: COMPLETE_EFFORT, focus: q ? q.inner : null })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    const body = (data.body || "").trim();
+    if (!body) throw new Error("模型没给出正文：" + (data.answer || "（空）").slice(0, 60));
+    // 模型只回「后面要接的部分」：已有内容就直接拼上（它带没带连接标点都行），整句重写也照收
+    const text = !has ? body.replace(/^[：:，,、；;—\s]+/, "") : body.startsWith(has) ? body : has + body;
+    let line, pos;
+    if (q) {  // 引号内：只换引号里的内容，引号本身和行内其余字原样保留
+      line = span.text.slice(0, q.start + 1) + text + span.text.slice(q.end);
+      pos = span.start + q.start + 1 + text.length;
+    } else {
+      line = `${indent}${span.no} ${text}${mark ? " " + mark : ""}`;
+      pos = span.start + line.length;
+    }
+    outline.value = outline.value.slice(0, span.start) + line + outline.value.slice(span.end);
+    markAI(line);  // 这一行是模型写的，区分显示时标出来
+    saveCurrent();
+    outline.focus();
+    outline.setSelectionRange(pos, pos);
+    pushSnap(false);  // 补全写成一步，Ctrl+Z 能整条撤回
+    $("prompt").textContent = data.prompt;
+    $("reason").textContent = data.reasoning || "（补全未产生 reasoning_content）";
+    const u = data.usage || {};
+    setOk(`已补全 ${span.no || "引号内"}：${text}   in=${u.prompt_tokens ?? "?"} out=${u.completion_tokens ?? "?"} 用时=${data.elapsed}s`);
+  } catch (e) {
+    setErr("补全失败：" + e.message);
+  } finally {
+    ctxBusy = false;
+  }
+}
+
+$("export").onclick = () => {
+  const blob = new Blob([outline.value + "\n"], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = fileTitle(outline.value) + ".md";
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+$("reset").onclick = () => {
+  if (!confirm("清空当前这份思维互动？")) return;
+  outline.value = "";
+  saveCurrent();
+  pushSnap(false);
+  items.innerHTML = '<div class="empty">已清空。</div>';
+  $("next").textContent = "";
+};
+</script>
+</body>
+</html>
