@@ -1,6 +1,11 @@
 package com.swarmflow.voiceagent.notify
 
 import android.content.Context
+import android.os.Build
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.util.Log
 import com.swarmflow.voiceagent.core.ProactivePlan
 import com.swarmflow.voiceagent.data.AgentPrompt
@@ -17,8 +22,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Duration
-import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 
 /**
  * 一条主动提醒的完整事务：读记忆 → 问模型 → 落盘 → 记打卡 → 发通知 + 提示音。
@@ -75,19 +81,22 @@ object ProactivePoke {
             Log.i(TAG, "poke 跳过：上一次还没跑完")
             return Result.Skipped
         }
-        // 闹钟和轮询会同时来敲门，这里统一把关：今天已经处理过、或者已经过了宽限窗，都不再问模型
+        // 闹钟和轮询会同时来敲门，这里统一把关：不在宽限窗内、或者这个插槽已经处理过，都不再问模型
+        val now = LocalDateTime.now()
+        val due = ProactivePlan.due(now)
         if (!force) {
-            val today = LocalDate.now()
-            if (PokeStore(app).lastDay() == today) {
-                Log.i(TAG, "poke 跳过：今天已经处理过")
+            if (due == null || Duration.between(due, now) > ProactivePlan.GRACE) {
+                Log.i(TAG, "poke 跳过：不在时间窗内（最近插槽 $due）")
                 return Result.Skipped
             }
-            val due = ProactivePlan.due()
-            if (due == null || Duration.between(due, LocalDateTime.now()) > ProactivePlan.GRACE) {
-                Log.i(TAG, "poke 跳过：不在时间窗内（最近时点 $due）")
+            if (PokeStore(app).lastSlot() == due.toString()) {
+                Log.i(TAG, "poke 跳过：这个插槽已经处理过（$due）")
                 return Result.Skipped
             }
         }
+        // 这次触发的身份：落在哪个插槽上就算哪个，force 也照算。
+        // 否则调试入口会把“当下时间”写进打卡，轮询发现插槽对不上，会紧接着再问一遍模型。
+        val slot = due ?: now
         running = true
         try {
             var last: Throwable? = null
@@ -98,7 +107,7 @@ object ProactivePoke {
                     delay(wait)
                 }
                 try {
-                    return attemptOnce(app, quiet)
+                    return attemptOnce(app, quiet, persist = !force, slot = slot)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -113,20 +122,14 @@ object ProactivePoke {
         }
     }
 
-    private suspend fun attemptOnce(app: Context, quiet: Boolean): Result {
+    private suspend fun attemptOnce(app: Context, quiet: Boolean, persist: Boolean, slot: LocalDateTime): Result {
         val store = SettingsStore(app)
         val pokeStore = PokeStore(app)
         val memory = MemoryBackends.create(MemoryModeStore(app).load(), File(app.filesDir, "agent"))
 
         val payload = withContext(Dispatchers.IO) { memory.payload() }
-        // 严格版整份 memory.md 当 system；窗口版走摘要 + 窗口，两条路只差一个通道后缀
-        val suffix = buildString {
-            append(AgentPrompt.PROACTIVE_SUFFIX)
-            if (pokeStore.lastDay() == LocalDate.now() && pokeStore.lastText().isNotBlank()) {
-                append("\n\n")
-                append(AgentPrompt.proactiveRepeatHint(pokeStore.lastText()))
-            }
-        }
+        // 只拼两样：场景提示词 + memory.md，不加任何“今天已说过什么”的附加提示
+        val suffix = AgentPrompt.proactiveSuffix(LocalTime.now().format(CLOCK))
         val llm = LlmClient { store.value }
         val system = payload.system?.let { it + "\n\n" + suffix }
         val reply = system?.let { llm.streamWithSystem(it, AgentPrompt.PROACTIVE_ASK) }
@@ -137,17 +140,25 @@ object ProactivePoke {
         val text = Sanitizer.display(buffer.toString()).trim()
 
         if (isSilent(text)) {
-            // 没有值得提的事：不落盘、不响铃，但今天算处理过了
-            pokeStore.markDay(LocalDate.now())
+            // 没有值得提的事：不落盘、不响铃，但这个插槽算处理过了（下个整点照常问）
+            pokeStore.markHandled(slot)
             Log.i(TAG, "poke 静默：模型没有找到值得提醒的事（$text）")
             return Result.Silent
         }
 
-        withContext(Dispatchers.IO) {
-            // 只写助手这一行：user 那半句是代码编的，写进去会污染记忆
-            memory.append("assistant", text)
+        // 调试入口（force）发的是测试消息，一律不落盘：真机上的 memory.md 是用户真实记忆，
+        // 不能被“测试提醒”混进去。正常到点触发照旧写一条，模型才知道自己刚才说过什么。
+        if (persist) {
+            withContext(Dispatchers.IO) {
+                // 只写助手这一行：user 那半句是代码编的，写进去会污染记忆
+                memory.append("assistant", text)
+            }
         }
-        pokeStore.markSent(LocalDate.now(), text)
+        pokeStore.markHandled(slot)
+        // 到这里才算“真的要发”：点屏、震动都放在这一行之后，静默时一律不碰。
+        // 有全屏权限时不自己点屏——屏先亮会让系统把全屏意图降成一条横幅，卡片反而更晚。
+        if (!ProactiveNotifier.canFullScreen(app)) wakeScreen(app)
+        haptic(app)
         ProactiveNotifier.post(app, text, fullScreen = !quiet)
         // 声音自己播：渠道那一声在这台机器上没响过，而我们至少能把它记进日志
         Chime.play(app)
@@ -155,11 +166,68 @@ object ProactivePoke {
         return Result.Sent(text)
     }
 
-    /** 模型输出“无”就是主动沉默；容错一下标点和空串。 */
+    /**
+     * 模型回“静默”就是这一刻不该打扰。顺带认旧的“无/没有”和空串，
+     * 以免模型偶尔回到老习惯时把这两个字当成消息发出去；首尾的中文引号一并去掉。
+     */
     private fun isSilent(text: String): Boolean {
-        val core = text.trim().trimEnd('。', '.', '！', '!', '～', '~', '，', ',')
-        return core.isEmpty() || core == "无" || core == "没有"
+        val core = text.trim().trimEnd('。', '.', '！', '!', '～', '~', '，', ',', '“', '”', '"')
+        return core.isEmpty() || core == "静默" || core == "无" || core == "没有"
     }
+
+    /**
+     * 震两短一长。
+     *
+     * 放在这里而不是 Receiver 里，是因为要等模型答复：逻辑上静默的那一刻，
+     * 用户不应该有任何感觉（震动、亮屏都算）。
+     */
+    internal fun haptic(context: Context) {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Vibrator::class.java)
+            } ?: return
+            if (!vibrator.hasVibrator()) return
+            if (Build.VERSION.SDK_INT >= 26) {
+                vibrator.vibrate(VibrationEffect.createWaveform(VIBRATE_PATTERN, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(VIBRATE_PATTERN, -1)
+            }
+            Log.i(TAG, "震动：两短一长")
+        }.onFailure { Log.w(TAG, "震动失败", it) }
+    }
+
+    /**
+     * 没拿到全屏通知权限时的兜底：自己点亮屏幕，至少让横幅刷得出来。
+     *
+     * 有全屏权限时**不点**：屏先亮会让系统把全屏意图降成一条横幅，卡片反而更晚，
+     * 而 MIUI 还会把横幅藏起来。
+     */
+    @Suppress("DEPRECATION")
+    internal fun wakeScreen(context: Context) {
+        runCatching {
+            context.getSystemService(PowerManager::class.java)
+                ?.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "voiceagent:poke:screen",
+                )
+                // 只是把屏幕点亮给人看，等系统自己的点亮计时接管
+                ?.apply { acquire(SCREEN_WAKE_MS) }
+            Log.i(TAG, "点亮屏幕：已请求")
+        }.onFailure { Log.w(TAG, "点亮屏幕失败", it) }
+    }
+
+    /** 场景提示词里填的“当前时间”：用真实时间，不用插槽时间。 */
+    private val CLOCK = DateTimeFormatter.ofPattern("HH:mm")
+
+    /** 两短一长：和系统默认通知的节奏差不多，不吓人。 */
+    private val VIBRATE_PATTERN = longArrayOf(0L, 180L, 140L, 180L, 140L, 400L)
+
+    /** 点屏后亮多久：够看清锁屏上的横幅就行，剩下的交给系统自己的亮屏计时。 */
+    private const val SCREEN_WAKE_MS = 5_000L
 
     private const val TAG = "ProactivePoke"
 }

@@ -15,7 +15,7 @@ data class AgentSettings(
     val speechRate: Float = 1.0f,
     /** 选中的音色，存的是 [VoicePreset] 的下标而不是模型 sid，换模型也不会错位。 */
     val voiceIndex: Int = VoicePreset.DEFAULT.ordinal,
-    /** 重要事宜提醒：打开后每天固定时点主动发一条消息（默认关，不打扰）。 */
+    /** 重要事宜提醒：打开后每个整点看一次要不要说话（默认关，不打扰）。 */
     val proactiveEnabled: Boolean = false,
 ) {
     val isReady: Boolean get() = apiKey.isNotBlank() && baseUrl.isNotBlank()

@@ -13,11 +13,20 @@ import java.time.LocalTime
  */
 object ProactivePlan {
 
-    /** 每天的时点：只改这一行，一天几个点就写几个。 */
-    val POKE_POINTS = listOf(LocalTime.of(9, 30))
+    /**
+     * 每天的插槽：早上 9 点到晚上 11 点，每个整点一个。
+     *
+     * 这一行就是“主动介入的频率”：改区间就改频率，点的个数 = 一天最多问模型几次。
+     * 调度是链式的：一次只排最近的一个，响过之后再排下一个，所以不需要给每个插槽占一个系统闹钟位。
+     */
+    val POKE_POINTS: List<LocalTime> = (9..23).map { LocalTime.of(it, 0) }
 
-    /** 宽限窗：过了时点两小时还没发出去，就认这一天错过了，不追。 */
-    val GRACE: Duration = Duration.ofHours(2)
+    /**
+     * 宽限窗：插槽过去半小时还没发出去，就认这个插槽错过了，不追。
+     *
+     * 必须小于插槽间隔（一小时），否则上一个插槽的话会串到下一个整点去说。
+     */
+    val GRACE: Duration = Duration.ofMinutes(30)
 
     /** 今天已经过去、且离现在最近的那个时点；还没到就返回 null。 */
     fun due(now: LocalDateTime = LocalDateTime.now()): LocalDateTime? = POKE_POINTS

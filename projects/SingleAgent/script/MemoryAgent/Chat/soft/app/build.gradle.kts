@@ -24,8 +24,8 @@ android {
         applicationId = "com.swarmflow.voiceagent"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.7.4"
+        versionCode = 11
+        versionName = "0.8.0"
 
         // sherpa-onnx 的 AAR 含 4 个 ABI 的 native lib，只留真机（arm64）和模拟器（x86_64）。
         // 出真机更新包时用 -PabiOnly=arm64，省掉 45MB 的 x86_64 库。

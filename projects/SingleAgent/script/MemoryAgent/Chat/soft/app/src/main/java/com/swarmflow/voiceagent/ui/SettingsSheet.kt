@@ -180,7 +180,7 @@ fun SettingsSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(text = "重要事宜提醒", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "每天 09:30 主动发一条消息：到点亮屏、响一声，锁屏上也能看到",
+                        text = "早 9 点到晚 11 点，每个整点看一次：有值得说的才发，没有就静默",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

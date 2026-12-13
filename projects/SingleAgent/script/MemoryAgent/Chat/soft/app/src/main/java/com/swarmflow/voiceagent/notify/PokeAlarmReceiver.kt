@@ -3,11 +3,7 @@ package com.swarmflow.voiceagent.notify
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.PowerManager
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import android.util.Log
 import com.swarmflow.voiceagent.BuildConfig
 import com.swarmflow.voiceagent.voice.Chime
@@ -35,19 +31,18 @@ class PokeAlarmReceiver : BroadcastReceiver() {
 
         Log.i(TAG, "闹钟到点")
         val force = intent.getBooleanExtra(ProactiveAlarm.EXTRA_FORCE, false)
-        // 谁去点屏有讲究：有全屏通知权限时**不自己点**。屏已亮的情况下系统会把全屏意图降成
-        // 一条横幅，卡片要等 10 秒才补（真机/模拟器都复现过），而 MIUI 还会把横幅藏起来。
-        // 没权限时才自己亮屏兜底，至少让人看见亮了的锁屏。
+        // 点屏与震动一律留到“确认真的要发”那一刻（[ProactivePoke] 里）再做：
+        // 模型可能回静默，那就一点动静都不能有，否则深夜也会把人吓醒。
         val canFullScreen = ProactiveNotifier.canFullScreen(app)
-        if (!canFullScreen) wakeScreen(app)
         Log.i(TAG, "全屏通知权限：$canFullScreen")
-        vibrate(context)
         val debugText = intent.getStringExtra(ProactiveAlarm.EXTRA_DEBUG_TEXT)
         Thread {
             var retried = false
             try {
                 // 调试：跳过模型，直接走「通知 + 提示音」——只为了单独验锁屏那一段
                 if (BuildConfig.DEBUG && !debugText.isNullOrBlank()) {
+                    if (!canFullScreen) ProactivePoke.wakeScreen(app)
+                    ProactivePoke.haptic(app)
                     ProactiveNotifier.post(app, debugText)
                     chime(app)
                     Log.i(TAG, "调试提醒已发（未经模型）：$debugText")
@@ -83,46 +78,10 @@ class PokeAlarmReceiver : BroadcastReceiver() {
         Chime.play(context)
     }
 
-    /** 没全屏通知权限时的兜底：至少把屏幕点亮，让横幅刷得出来。 */
-    @Suppress("DEPRECATION")
-    private fun wakeScreen(context: Context) {
-        runCatching {
-            context.getSystemService(PowerManager::class.java)
-                ?.newWakeLock(
-                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-                    "$WAKE_LOCK_TAG:screen",
-                )
-                // 只是把屏幕点亮给人看，等系统自己的点亮计时接管
-                ?.apply { acquire(SCREEN_WAKE_MS) }
-        }.onFailure { Log.w(TAG, "点亮屏幕失败", it) }
-    }
-
-    /** 锁屏上什么都不显示时，震动是最后一道“有人找你”的提示。 */
-    private fun vibrate(context: Context) {
-        runCatching {
-            val vibrator = if (Build.VERSION.SDK_INT >= 31) {
-                context.getSystemService(VibratorManager::class.java)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Vibrator::class.java)
-            } ?: return
-            if (!vibrator.hasVibrator()) return
-            if (Build.VERSION.SDK_INT >= 26) {
-                vibrator.vibrate(VibrationEffect.createWaveform(VIBRATE_PATTERN, -1))
-            } else {
-                @Suppress("DEPRECATION")
-                vibrator.vibrate(VIBRATE_PATTERN, -1)
-            }
-        }.onFailure { Log.w(TAG, "震动失败", it) }
-    }
-
     private companion object {
         const val TAG = "PokeAlarm"
         const val WAKE_LOCK_TAG = "voiceagent:poke"
         const val WAKE_LOCK_TIMEOUT_MS = 120_000L
         const val WORK_TIMEOUT_MS = 100_000L
-        const val SCREEN_WAKE_MS = 5_000L
-        /** 两短一长：和系统默认通知的节奏差不多，不吓人。 */
-        val VIBRATE_PATTERN = longArrayOf(0L, 180L, 140L, 180L, 140L, 400L)
     }
 }

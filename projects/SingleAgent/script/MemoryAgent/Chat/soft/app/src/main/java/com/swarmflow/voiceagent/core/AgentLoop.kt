@@ -473,7 +473,7 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
      * 实测关屏十分钟里一次心跳都没有。所以准点靠 [ProactiveAlarm] 的系统闹钟，
      * 这里只负责两件事：闹钟被系统吞掉时兜底，以及人正在用手机时不必等下一次闹钟。
      *
-     * 「今天发过没有」记在 [PokeStore] 里，跨进程重启也不会重复。
+     * 「这个插槽处理过没有」记在 [PokeStore] 里，跨进程重启也不会重复。
      */
     private fun startPokeClock() {
         if (pokeClockJob?.isActive == true) return
@@ -494,7 +494,8 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         if (!settings.proactiveEnabled || !settings.isReady) return
         val now = LocalDateTime.now()
         val due = ProactivePlan.due(now) ?: return
-        if (pokeStore.lastDay() == now.toLocalDate()) return
+        // 轮询每分钟都跑：这个插槽已经问过了就等到下一个，别反复打模型
+        if (pokeStore.lastSlot() == due.toString()) return
         if (Duration.between(due, now) > ProactivePlan.GRACE) return
         // 连续失败就别每分钟重打模型：留给下一次系统闹钟或重启后再试
         if (pokeFails >= MAX_POKE_FAILS) return
@@ -556,7 +557,7 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * 调试入口：立刻跑一次主动提醒，不等 09:30。
+     * 调试入口：立刻跑一次主动提醒，不等整点。
      * - `--es poke now`：走真实逻辑（受开关约束，用来验开关）
      * - `--es poke force`：绕过开关，只验内容质量
      */

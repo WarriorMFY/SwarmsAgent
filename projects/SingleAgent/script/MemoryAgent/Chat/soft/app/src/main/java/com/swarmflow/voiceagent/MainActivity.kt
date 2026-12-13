@@ -176,7 +176,7 @@ class MainActivity : ComponentActivity() {
         // 导出多个音色的 wav 样本，用来事后挑人声
         val dump = intent?.getStringExtra(EXTRA_DUMP)?.trim()
         if (!dump.isNullOrEmpty()) loop.debugDumpVoices(dump, 2)
-        // 主动提醒：--es proactive on|off 控开关，--es poke now|force 立刻跑一次（不等 09:30）
+        // 主动提醒：--es proactive on|off 控开关，--es poke now|force 立刻跑一次（不等整点）
         val proactive = intent?.getStringExtra(EXTRA_PROACTIVE)?.trim()
         if (!proactive.isNullOrEmpty()) loop.debugProactive(proactive.equals("on", ignoreCase = true))
         val poke = intent?.getStringExtra(EXTRA_POKE)?.trim()
