@@ -15,6 +15,8 @@ data class AgentSettings(
     val speechRate: Float = 1.0f,
     /** 选中的音色，存的是 [VoicePreset] 的下标而不是模型 sid，换模型也不会错位。 */
     val voiceIndex: Int = VoicePreset.DEFAULT.ordinal,
+    /** 重要事宜提醒：打开后每天固定时点主动发一条消息（默认关，不打扰）。 */
+    val proactiveEnabled: Boolean = false,
 ) {
     val isReady: Boolean get() = apiKey.isNotBlank() && baseUrl.isNotBlank()
 
@@ -52,6 +54,7 @@ class SettingsStore(context: Context) {
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
             speechRate = prefs.getFloat(KEY_RATE, 1.0f).coerceIn(0.6f, 1.4f),
             voiceIndex = prefs.getInt(KEY_VOICE, VoicePreset.DEFAULT.ordinal),
+            proactiveEnabled = prefs.getBoolean(KEY_PROACTIVE, false),
         )
         set(newValue) {
             prefs.edit()
@@ -60,6 +63,7 @@ class SettingsStore(context: Context) {
                 .putString(KEY_API_KEY, newValue.apiKey)
                 .putFloat(KEY_RATE, newValue.speechRate)
                 .putInt(KEY_VOICE, newValue.voiceIndex)
+                .putBoolean(KEY_PROACTIVE, newValue.proactiveEnabled)
                 .apply()
         }
 
@@ -85,5 +89,6 @@ class SettingsStore(context: Context) {
         const val KEY_API_KEY = "api_key"
         const val KEY_RATE = "speech_rate"
         const val KEY_VOICE = "voice_index"
+        const val KEY_PROACTIVE = "proactive_enabled"
     }
 }

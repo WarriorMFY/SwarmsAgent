@@ -3,6 +3,19 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 主动提醒的系统通知：Android 13+ 需要运行时授权，没给就只亮红点 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 闹钟唤醒后跑一次 LLM 请求期间把 CPU 抱住，不让它睡回去 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 锁屏上什么都不显示时的最后一道提示 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!--
+      精确闹钟：用 USE_EXACT_ALARM 自动授予（面向闹钟/日历类应用的常规做法），
+      拿不到时 ProactiveAlarm 自动退回 setAndAllowWhileIdle。
+    -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    <!-- 提醒到点时直接把那一屏盖在锁屏上（亮屏、不解锁），否则只能等用户自己点亮 -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
 
     <uses-feature
         android:name="android.hardware.microphone"
@@ -28,6 +41,25 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 每天到点的系统闹钟：屏幕冻结/进程空闲时唯一能穿透的方式 -->
+        <receiver
+            android:name=".notify.PokeAlarmReceiver"
+            android:exported="false" />
+
+        <!--
+            提醒的那一屏：不在最近任务里留痕，盖在锁屏上、走完就关
+        -->
+        <activity
+            android:name=".notify.PokeAlertActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:showWhenLocked="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.VoiceAgent.LockAlert"
+            android:turnScreenOn="true" />
     </application>
 
 </manifest>

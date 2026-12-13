@@ -31,6 +31,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +67,12 @@ fun ChatScreen(loop: AgentLoop, onBack: () -> Unit) {
     LaunchedEffect(Unit) {
         loop.loadChatHistory()
         ready = true
+    }
+
+    // 人在打字页时不弹未读红点；退出时再把标记交还回去
+    DisposableEffect(Unit) {
+        loop.setChatVisible(true)
+        onDispose { loop.setChatVisible(false) }
     }
 
     fun send() {

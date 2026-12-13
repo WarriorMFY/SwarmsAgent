@@ -1,11 +1,16 @@
 package com.swarmflow.voiceagent
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +20,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -26,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,15 +47,27 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.swarmflow.voiceagent.core.AgentLoop
 import com.swarmflow.voiceagent.memory.MemoryMode
+import com.swarmflow.voiceagent.notify.ProactiveAlarm
 import com.swarmflow.voiceagent.ui.ChatScreen
 import com.swarmflow.voiceagent.ui.SettingsSheet
 import com.swarmflow.voiceagent.ui.VoiceScreen
 import com.swarmflow.voiceagent.voice.MicProbe
 import java.io.File
+import java.time.LocalDateTime
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var loop: AgentLoop
+
+    /** 通知权限：Android 13+ 才能弹通知，没拿到就安静降级成「只有红点」。 */
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,6 +77,8 @@ class MainActivity : ComponentActivity() {
 
         loop = ViewModelProvider(this)[AgentLoop::class.java]
         handleIntent(intent)
+        // 开关是开着的，就确保能弹通知（只在第一次或拒绝后还会问一次）
+        if (loop.settings.value.proactiveEnabled) ensureNotificationPermission()
 
         setContent {
             MaterialTheme(
@@ -67,9 +89,19 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     val memoryBytes by loop.memoryBytes.collectAsStateWithLifecycle()
+                    val unread by loop.unread.collectAsStateWithLifecycle()
                     val settings by loop.settings.collectAsStateWithLifecycle()
+                    val openChat by loop.openChat.collectAsStateWithLifecycle()
                     var chatMode by remember { mutableStateOf(false) }
                     var showSettings by remember { mutableStateOf(false) }
+
+                    // 点通知进来：直接落到打字页，不用用户自己滑
+                    LaunchedEffect(openChat) {
+                        if (openChat) {
+                            chatMode = true
+                            loop.consumeOpenChat()
+                        }
+                    }
 
                     Column(
                         modifier = Modifier
@@ -79,6 +111,7 @@ class MainActivity : ComponentActivity() {
                         // 固定顶部栏：记忆用量 + 设置，切换交互方式时它不动
                         AppTopBar(
                             memoryBytes = memoryBytes,
+                            unread = unread,
                             onSettings = { showSettings = true },
                         )
                         // 只有这一块随语音/打字切换，滑动也只在这里生效
@@ -105,6 +138,7 @@ class MainActivity : ComponentActivity() {
                             onPreview = { loop.previewVoice(it) },
                             onSave = {
                                 loop.updateSettings(it)
+                                if (it.proactiveEnabled) ensureNotificationPermission()
                                 showSettings = false
                             },
                         )
@@ -119,8 +153,10 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** debug 包才处理：把 intent 里的文字当作"用户说的话"，用于无语音识别的环境自测。 */
+    /** 通知点进来要落到打字页：这条正式包也要生效，所以放在 debug 判断之前。 */
     private fun handleIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_OPEN_CHAT, false) == true) loop.requestOpenChat()
+        // 下面全部是 debug 包才处理的：把 intent 里的文字当作「用户说的话」，用于无语音识别的环境自测。
         if (!BuildConfig.DEBUG) return
         // 切换记忆实现：--es memory strict|window（严格版 = memory.md 全量，窗口版 = 原实现）
         val memoryMode = intent?.getStringExtra(EXTRA_MEMORY)?.trim()
@@ -140,9 +176,29 @@ class MainActivity : ComponentActivity() {
         // 导出多个音色的 wav 样本，用来事后挑人声
         val dump = intent?.getStringExtra(EXTRA_DUMP)?.trim()
         if (!dump.isNullOrEmpty()) loop.debugDumpVoices(dump, 2)
+        // 主动提醒：--es proactive on|off 控开关，--es poke now|force 立刻跑一次（不等 09:30）
+        val proactive = intent?.getStringExtra(EXTRA_PROACTIVE)?.trim()
+        if (!proactive.isNullOrEmpty()) loop.debugProactive(proactive.equals("on", ignoreCase = true))
+        val poke = intent?.getStringExtra(EXTRA_POKE)?.trim()
+        if (!poke.isNullOrEmpty()) loop.debugPoke(force = poke.equals("force", ignoreCase = true))
+        if (intent?.getStringExtra(EXTRA_CHIME) != null) loop.debugChime()
+        // 闹钟真机验证：--es alarm 60 → 60 秒后由系统闹钟跑一次，用来验「锁屏能不能收到」
+        // 配上 --es alarmText "…" 就跳过模型直接发这句，用来单独验锁屏的亮屏/响声/卡片
+        val alarm = intent?.getStringExtra(EXTRA_ALARM)?.trim()?.toLongOrNull()
+        if (alarm != null) {
+            ProactiveAlarm.scheduleAt(
+                this,
+                LocalDateTime.now().plusSeconds(alarm),
+                force = true,
+                debugText = intent.getStringExtra(EXTRA_ALARM_TEXT),
+            )
+            Log.i("MainActivity", "调试闹钟：$alarm 秒后")
+        }
     }
 
-    private companion object {
+    // 公开是为了给 ProactiveNotifier 拼通知的跳转 intent
+    companion object {
+        const val EXTRA_OPEN_CHAT = "openChat"
         const val EXTRA_SAY = "say"
         const val EXTRA_MEMORY = "memory"
         const val EXTRA_WAV = "wav"
@@ -150,15 +206,20 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_VOICE = "voice"
         const val EXTRA_PROBE = "probe"
         const val EXTRA_DUMP = "dump"
+        const val EXTRA_POKE = "poke"
+        const val EXTRA_PROACTIVE = "proactive"
+        const val EXTRA_CHIME = "chime"
+        const val EXTRA_ALARM = "alarm"
+        const val EXTRA_ALARM_TEXT = "alarmText"
     }
 }
 
 /**
- * 固定顶部栏：左边记忆用量、右边设置。
+ * 固定顶部栏：左边记忆用量、右边未读红点 + 设置。
  * 语音/打字切换只发生在它下方，所以这一条永远不动。
  */
 @Composable
-private fun AppTopBar(memoryBytes: Long, onSettings: () -> Unit) {
+private fun AppTopBar(memoryBytes: Long, unread: Int, onSettings: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -167,6 +228,15 @@ private fun AppTopBar(memoryBytes: Long, onSettings: () -> Unit) {
     ) {
         MemoryUsage(bytes = memoryBytes)
         Spacer(Modifier.weight(1f))
+        if (unread > 0) {
+            // 主动消息到了但人不在打字页：一颗小红点，不自动跳页
+            Surface(
+                color = MaterialTheme.colorScheme.error,
+                shape = CircleShape,
+                modifier = Modifier.size(8.dp),
+            ) {}
+            Spacer(Modifier.width(6.dp))
+        }
         IconButton(onClick = onSettings) {
             Icon(
                 imageVector = Icons.Filled.Settings,

@@ -6,12 +6,17 @@ import androidx.lifecycle.AndroidViewModel
 import com.swarmflow.voiceagent.BuildConfig
 import com.swarmflow.voiceagent.data.AgentPrompt
 import com.swarmflow.voiceagent.data.AgentSettings
+import com.swarmflow.voiceagent.data.PokeStore
 import com.swarmflow.voiceagent.data.SettingsStore
+import com.swarmflow.voiceagent.notify.ProactiveAlarm
+import com.swarmflow.voiceagent.notify.ProactiveNotifier
+import com.swarmflow.voiceagent.notify.ProactivePoke
 import com.swarmflow.voiceagent.llm.LlmClient
 import com.swarmflow.voiceagent.memory.MemoryBackend
 import com.swarmflow.voiceagent.memory.MemoryBackends
 import com.swarmflow.voiceagent.memory.MemoryMode
 import com.swarmflow.voiceagent.memory.MemoryModeStore
+import com.swarmflow.voiceagent.voice.Chime
 import com.swarmflow.voiceagent.voice.Sanitizer
 import com.swarmflow.voiceagent.voice.SherpaStt
 import com.swarmflow.voiceagent.voice.SpeechInput
@@ -36,6 +41,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.Duration
+import java.time.LocalDate
+import java.time.LocalDateTime
 
 enum class AgentState { IDLE, LISTENING, THINKING, SPEAKING, ERROR, LONG_LISTENING }
 
@@ -70,6 +78,7 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val settingsStore = SettingsStore(app)
+    private val pokeStore = PokeStore(app)
 
     /** 记忆模式的持久化开关（独立 SharedPreferences，不碰 AgentSettings）。 */
     private val modeStore = MemoryModeStore(app)
@@ -121,6 +130,14 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     val chat: StateFlow<ChatUi> = _chat.asStateFlow()
     private var chatJob: Job? = null
 
+    /** 主动消息的未读数：打字页开着时恒为 0，否则顶部栏亮红点。 */
+    private val _unread = MutableStateFlow(0)
+    val unread: StateFlow<Int> = _unread.asStateFlow()
+
+    /** 打字页是否在前台。由 [com.swarmflow.voiceagent.ui.ChatScreen] 的生命周期回写。 */
+    @Volatile
+    private var chatVisible = false
+
     /** 实时音量（0..1）：识别与播报两条链路都会往里推，界面拿它驱动声波。 */
     private val _level = MutableStateFlow(0f)
     val level: StateFlow<Float> = _level.asStateFlow()
@@ -138,6 +155,16 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
     private var summaryJob: Job? = null
     private var spokenSentences = 0
     private val answerBuffer = StringBuilder()
+
+    /** 主动提醒的时钟任务、以及本次进程里连续失败了几次。 */
+    private var pokeClockJob: Job? = null
+    private var pokeJob: Job? = null
+    @Volatile
+    private var pokeFails = 0
+
+    /** 点通知要直接落到打字页：界面订阅它，消费完置回 false。 */
+    private val _openChat = MutableStateFlow(false)
+    val openChat: StateFlow<Boolean> = _openChat.asStateFlow()
 
     /** 正在放设置页里的试听；播完要回 IDLE，而不是像对话那样重新开麦。 */
     private var previewPending = false
@@ -170,6 +197,9 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         applySpeech()
         _memoryBytes.value = runCatching { memory.sizeBytes() }.getOrDefault(0L)
         refreshChatHistory()
+        startPokeClock()
+        // 屏幕一灭进程就会被冻结，进程内时钟靠不住；真正准点的是这条系统闹钟
+        if (settingsStore.value.proactiveEnabled) ProactiveAlarm.scheduleNext(getApplication())
 
         // 电平从具体引擎推上来，界面只关心一个 0..1 的值
         stt.onLevel = { pushLevel(it) }
@@ -257,6 +287,9 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         settingsStore.value = newValue
         _settings.value = settingsStore.value
         applySpeech()
+        // 开关或 Key 变了，下一发闹钟重新排：关掉就不必再叫醒系统
+        if (newValue.proactiveEnabled) ProactiveAlarm.scheduleNext(getApplication())
+        else ProactiveAlarm.cancel(getApplication())
         if (!running && _ui.value.status.startsWith("请先在右上角设置里填入")) {
             _ui.update { it.copy(status = "点开始，然后直接说话") }
         }
@@ -411,6 +444,145 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
         tts.beginTurn()
         tts.enqueue(PREVIEW_TEXT)
         tts.markStreamEnd()
+    }
+
+    // ---- 主动提醒 ----
+
+    /** 打字页是否在前台：人在打字页时收到的主动消息不算未读。 */
+    fun setChatVisible(visible: Boolean) {
+        chatVisible = visible
+        Log.i(TAG, "打字页可见 = $visible")
+        if (visible) {
+            _unread.value = 0
+            ProactiveNotifier.cancel(getApplication<Application>())
+        }
+    }
+
+    fun requestOpenChat() {
+        _openChat.value = true
+    }
+
+    fun consumeOpenChat() {
+        _openChat.value = false
+    }
+
+    /**
+     * 主动提醒的兜底轮询：每分钟看一眼「现在是不是已经过了某个固定时点」。
+     *
+     * 它只在应用醒着时跑得到——屏幕一灭，进程会被系统冻结（cached app freezer），
+     * 实测关屏十分钟里一次心跳都没有。所以准点靠 [ProactiveAlarm] 的系统闹钟，
+     * 这里只负责两件事：闹钟被系统吞掉时兜底，以及人正在用手机时不必等下一次闹钟。
+     *
+     * 「今天发过没有」记在 [PokeStore] 里，跨进程重启也不会重复。
+     */
+    private fun startPokeClock() {
+        if (pokeClockJob?.isActive == true) return
+        pokeClockJob = scope.launch {
+            var tick = 0
+            while (true) {
+                tick++
+                // 心跳：锁屏/深睡时它会不会停，只能靠这行日志看
+                Log.d(TAG, "poke 轮询 #$tick ${LocalDateTime.now().toLocalTime().withNano(0)}")
+                maybePokeByClock()
+                delay(POKE_TICK_MS)
+            }
+        }
+    }
+
+    private fun maybePokeByClock() {
+        val settings = _settings.value
+        if (!settings.proactiveEnabled || !settings.isReady) return
+        val now = LocalDateTime.now()
+        val due = ProactivePlan.due(now) ?: return
+        if (pokeStore.lastDay() == now.toLocalDate()) return
+        if (Duration.between(due, now) > ProactivePlan.GRACE) return
+        // 连续失败就别每分钟重打模型：留给下一次系统闹钟或重启后再试
+        if (pokeFails >= MAX_POKE_FAILS) return
+        Log.i(TAG, "poke 轮询：到点 ${due.toLocalTime()}，现在 ${now.toLocalTime().withNano(0)}")
+        pokeNow()
+    }
+
+    /**
+     * 主动发一条消息：只走「记忆 → LLM → 打字气泡」，**不碰 tts、不碰语音状态机**。
+     *
+     * 真正的请求、落盘、通知都在 [ProactivePoke] 里（系统闹钟那条路也用它），
+     * 这里只做界面才有的事：让路、画气泡、维护未读红点。
+     *
+     * @param force 仅 debug 入口用：绕过开关，用来单独验内容质量。
+     */
+    fun pokeNow(force: Boolean = false) {
+        if (pokeJob?.isActive == true) {
+            Log.i(TAG, "poke 跳过：上一次还没跑完")
+            return
+        }
+        if (!force && !_settings.value.proactiveEnabled) {
+            Log.i(TAG, "poke 跳过：开关关闭")
+            return
+        }
+        if (!_settings.value.isReady) {
+            Log.i(TAG, "poke 跳过：还没填 API Key")
+            return
+        }
+        if (_chat.value.busy || _ui.value.state != AgentState.IDLE) {
+            // 正在对话就不插嘴：系统闹钟与下一次轮询都会再来
+            Log.i(TAG, "poke 让路：正在对话")
+            return
+        }
+        pokeJob = scope.launch {
+            when (val result = ProactivePoke.poke(getApplication(), force, quiet = true)) {
+                is ProactivePoke.Result.Sent -> {
+                    pokeFails = 0
+                    val bytes = withContext(Dispatchers.IO) { memory.sizeBytes() }
+                    _memoryBytes.value = bytes
+                    _chat.update { it.copy(messages = it.messages + ChatMessage("assistant", result.text)) }
+                    if (chatVisible) {
+                        // 人就在打字页：通知没意义，收掉只留气泡
+                        ProactiveNotifier.cancel(getApplication())
+                    } else {
+                        _unread.update { it + 1 }
+                    }
+                }
+
+                ProactivePoke.Result.Silent -> pokeFails = 0
+
+                is ProactivePoke.Result.Failed -> {
+                    pokeFails++
+                    Log.w(TAG, "poke 失败（本次进程第 $pokeFails 次），等下一次闹钟或轮询")
+                }
+
+                ProactivePoke.Result.Skipped -> Unit
+            }
+        }
+    }
+
+    /**
+     * 调试入口：立刻跑一次主动提醒，不等 09:30。
+     * - `--es poke now`：走真实逻辑（受开关约束，用来验开关）
+     * - `--es poke force`：绕过开关，只验内容质量
+     */
+    fun debugPoke(force: Boolean = false) {
+        if (!BuildConfig.DEBUG) return
+        pokeNow(force = force)
+    }
+
+    /**
+     * 调试入口：只响一声提示音，不调模型、不写记忆。
+     * `adb shell am start -n com.swarmflow.voiceagent/.MainActivity --es chime 1`
+     */
+    fun debugChime() {
+        if (!BuildConfig.DEBUG) return
+        Log.i(TAG, "chime 调试触发")
+        Chime.play(getApplication<Application>())
+    }
+
+    /**
+     * 调试入口：直接开关重要事宜提醒，用来验开关真的挡得住。
+     * `adb shell am start -n com.swarmflow.voiceagent/.MainActivity --es proactive on|off`
+     */
+    fun debugProactive(on: Boolean) {
+        if (!BuildConfig.DEBUG) return
+        updateSettings(settingsStore.value.copy(proactiveEnabled = on))
+        Log.i(TAG, "proactive = $on")
     }
 
     // ---- 循环内部 ----
@@ -697,6 +869,12 @@ class AgentLoop(app: Application) : AndroidViewModel(app) {
 
         /** 试听用的句子：长度适中，话头话尾都有，能听出语气和尾音。 */
         const val PREVIEW_TEXT = "你好，我是你的聊天助手，有什么可以帮你？"
+
+        /** 兜底轮询间隔：只在应用醒着时跑得到，准点靠系统闹钟。 */
+        const val POKE_TICK_MS = 60_000L
+
+        /** 一次失败后最多再试几次，避免拿一个坏 Key 每分钟重打模型。 */
+        const val MAX_POKE_FAILS = 5
 
         val SUMMARY_SYSTEM = """
             你在压缩一段语音对话的记忆。

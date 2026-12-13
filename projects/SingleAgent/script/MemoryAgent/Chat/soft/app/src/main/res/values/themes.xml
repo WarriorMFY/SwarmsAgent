@@ -5,4 +5,15 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
     </style>
+
+    <!--
+      提醒那一屏：透明底，让锁屏壁纸透出来；不要标题栏和调暗，
+      看着才像一条“弹出来又被收起”的消息，而不是一个页面。
+    -->
+    <style name="Theme.VoiceAgent.LockAlert" parent="Theme.VoiceAgent">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
 </resources>
