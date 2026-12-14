@@ -1,0 +1,17 @@
+{
+  "name": "remotion-teacher-tool-call-lesson",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Function Calling 协议速通 · 线条教学视频（Remotion）",
+  "scripts": {
+    "studio": "remotion studio",
+    "render": "remotion render",
+    "compositions": "remotion compositions"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.549",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.549"
+  }
+}

@@ -14,3 +14,6 @@ workspace/
 
 # 真机调试时导出的记忆快照，含用户聊天原文
 **/soft/tools/_backup/
+
+# RemotionTeacher：Remotion 工具目录是指向本机 CommonTool 的 Junction，只本地引用不提交
+projects/RemotionTeacher/Remotion/
