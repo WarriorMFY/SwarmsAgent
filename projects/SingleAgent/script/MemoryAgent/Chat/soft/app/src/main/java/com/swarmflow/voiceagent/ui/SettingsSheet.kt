@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -231,6 +232,11 @@ private fun ReminderPermissions() {
         Build.VERSION.SDK_INT < 31 ||
             context.getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() != false
     }
+    val ignoringBattery = remember(tick) {
+        Build.VERSION.SDK_INT < 23 ||
+            (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+    }
     val notifyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { tick++ }
@@ -263,12 +269,33 @@ private fun ReminderPermissions() {
     )
     if (miuiPermissionsPage(context)) {
         GuideRow(
-            name = "后台弹出界面",
-            hint = "小米/红米的「其他权限」里还有这一项，锁屏上看不到卡片时再来开",
+            name = "后台弹出界面 / 自启动",
+            hint = "小米/红米在这里开「后台弹出界面」和「自启动」：不给的话上滑杀后台后很难再被唤醒",
             action = "去设置",
             onClick = { openMiuiPermissions(context) },
         )
     }
+    PermissionRow(
+        name = "忽略电池优化",
+        hint = "被系统深度休眠冻结时到点可能不醒，建议允许后台活动",
+        ok = ignoringBattery,
+        onFix = {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + context.packageName),
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // 个别 ROM 不认带 package 的直达页，退到系统电池优化总列表
+            runCatching { context.startActivity(intent) }
+                .onFailure {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }
+                }
+        },
+    )
     PermissionRow(
         name = "精确闹钟",
         hint = "关上则到点时间可能偏几分钟",

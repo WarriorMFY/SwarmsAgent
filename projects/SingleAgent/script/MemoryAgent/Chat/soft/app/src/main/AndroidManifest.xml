@@ -16,6 +16,10 @@
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <!-- 提醒到点时直接把那一屏盖在锁屏上（亮屏、不解锁），否则只能等用户自己点亮 -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- 开机 / 覆盖安装后重新接上闹钟链：否则重启一次提醒就断，直到手动打开应用 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 引导用户把本应用移出电池优化白名单，降低被深度休眠冻结、杀掉后不醒的概率 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <uses-feature
         android:name="android.hardware.microphone"
@@ -46,6 +50,19 @@
         <receiver
             android:name=".notify.PokeAlarmReceiver"
             android:exported="false" />
+
+        <!-- 开机 / 应用更新后重排闹钟链：被杀后恢复提醒的关键兜底 -->
+        <receiver
+            android:name=".notify.BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
 
         <!--
             提醒的那一屏：不在最近任务里留痕，盖在锁屏上、走完就关

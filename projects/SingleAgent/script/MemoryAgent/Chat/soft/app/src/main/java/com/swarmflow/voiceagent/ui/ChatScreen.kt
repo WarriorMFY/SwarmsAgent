@@ -44,6 +44,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.swarmflow.voiceagent.core.AgentLoop
 import com.swarmflow.voiceagent.core.ChatMessage
@@ -69,9 +72,24 @@ fun ChatScreen(loop: AgentLoop, onBack: () -> Unit) {
         ready = true
     }
 
-    // 人在打字页时不弹未读红点；退出时再把标记交还回去
-    DisposableEffect(Unit) {
-        loop.setChatVisible(true)
+    // 只有「打字页在组合中 + 应用真正在前台」才算 chatVisible。
+    // 坑在 DisposableEffect 只跟踪是否在组合里：按 Home 切后台时组合并不销毁，
+    // 老写法会让 chatVisible 停在 true，于是应用在后台时到点的提醒被误 cancel——
+    // 只剩响铃、通知栏却没卡片（正是那次实测暴露的问题）。
+    // 叠一层生命周期：ON_PAUSE/ON_STOP 立即置 false，把通知交还给系统闹钟那条链路正常发。
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var foreground by remember {
+        mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            foreground = event == Lifecycle.Event.ON_RESUME
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    DisposableEffect(foreground) {
+        loop.setChatVisible(foreground)
         onDispose { loop.setChatVisible(false) }
     }
 

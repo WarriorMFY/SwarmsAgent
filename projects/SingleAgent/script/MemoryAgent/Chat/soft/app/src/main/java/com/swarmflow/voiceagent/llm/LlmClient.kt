@@ -75,15 +75,19 @@ class LlmClient(private val settingsProvider: () -> AgentSettings) {
      * messages 只有 system + user 两条：历史全部在 system 里，随记忆文件一起增长。
      * 解析逻辑与 [stream] 保持一致，但没有复用 [buildRequest]/[stream] 的方法体——
      * 原实现（人设 + 摘要 + 窗口）保持原样，两条路径互不影响。
+     *
+     * @param temperature 采样温度。打字/语音通道用默认 0.6 保持口语感；
+     *   主动提醒（poke）传低温，让「没有可提醒就回静默」这类指令更稳定地被遵守，
+     *   减少模型把「静默」夹进一长句解释里导致误发通知的情况。
      */
-    fun streamWithSystem(system: String, userText: String): Flow<String> = flow {
+    fun streamWithSystem(system: String, userText: String, temperature: Double = 0.6): Flow<String> = flow {
         val settings = settingsProvider()
         if (settings.apiKey.isBlank()) throw LlmException("请先在设置里填入 API Key")
 
         val body = JSONObject().apply {
             put("model", settings.model)
             put("stream", true)
-            put("temperature", 0.6)
+            put("temperature", temperature)
             put("max_tokens", MAX_ANSWER_TOKENS)
             put(
                 "messages", JSONArray().apply {

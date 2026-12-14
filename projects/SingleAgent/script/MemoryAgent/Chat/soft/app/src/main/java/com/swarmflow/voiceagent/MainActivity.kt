@@ -153,6 +153,17 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // 前台兜底自愈：只要回到前台就重排一次闹钟链。
+        // 应用被杀、重启、或那条唯一闹钟被系统单独丢掉时，链就断了；
+        // 光靠 ViewModel 初始化（只在冷启动跑）和改设置才重排，不够。
+        // 调试闹钟用的是独立请求码（REQUEST_CODE_DEBUG），不会被这里覆盖。
+        if (::loop.isInitialized && loop.settings.value.proactiveEnabled) {
+            ProactiveAlarm.scheduleNext(this)
+        }
+    }
+
     /** 通知点进来要落到打字页：这条正式包也要生效，所以放在 debug 判断之前。 */
     private fun handleIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_OPEN_CHAT, false) == true) loop.requestOpenChat()
@@ -191,6 +202,7 @@ class MainActivity : ComponentActivity() {
                 LocalDateTime.now().plusSeconds(alarm),
                 force = true,
                 debugText = intent.getStringExtra(EXTRA_ALARM_TEXT),
+                requestCode = ProactiveAlarm.REQUEST_CODE_DEBUG,
             )
             Log.i("MainActivity", "调试闹钟：$alarm 秒后")
         }

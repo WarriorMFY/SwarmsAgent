@@ -28,7 +28,12 @@ object ProactiveAlarm {
 
     fun scheduleNext(context: Context) {
         val next = ProactivePlan.next() ?: return
+        // 主闹钟：AlarmClock 优先级最高，系统不会攒着晚投，熄屏也能唤醒
         scheduleAt(context, next)
+        // 备份闹钟：同一时点再挂一条独立的普通闹钟（不同请求码）。
+        // 单链最怕“唯一那一条被系统单独丢掉就整条断”，多一条冗余抗这个。
+        // 两条都到点也没关系——接收器按插槽去重，只会真发一次。
+        scheduleAt(context, next, asAlarmClock = false, requestCode = REQUEST_CODE_BACKUP)
     }
 
     fun scheduleRetry(context: Context, afterMs: Long = RETRY_DELAY_MS) {
@@ -42,12 +47,13 @@ object ProactiveAlarm {
         force: Boolean = false,
         asAlarmClock: Boolean = true,
         debugText: String? = null,
+        requestCode: Int = REQUEST_CODE,
     ) {
         val manager = context.getSystemService(AlarmManager::class.java) ?: return
         val triggerAt = at.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
         val pending = PendingIntent.getBroadcast(
             context,
-            REQUEST_CODE,
+            requestCode,
             Intent(context, PokeAlarmReceiver::class.java)
                 .putExtra(EXTRA_FORCE, force)
                 .putExtra(EXTRA_DEBUG_TEXT, debugText),
@@ -88,17 +94,26 @@ object ProactiveAlarm {
 
     fun cancel(context: Context) {
         val manager = context.getSystemService(AlarmManager::class.java) ?: return
-        val pending = PendingIntent.getBroadcast(
-            context,
-            REQUEST_CODE,
-            Intent(context, PokeAlarmReceiver::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        runCatching { manager.cancel(pending) }
+        // 主链和备份两条都要收，只关一条会留下备份闹钟继续到点
+        for (code in intArrayOf(REQUEST_CODE, REQUEST_CODE_BACKUP)) {
+            val pending = PendingIntent.getBroadcast(
+                context,
+                code,
+                Intent(context, PokeAlarmReceiver::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            runCatching { manager.cancel(pending) }
+        }
     }
 
     private const val REQUEST_CODE = 2001
     private const val REQUEST_CODE_SHOW = 2002
+
+    /** 备份闹钟的请求码：与主链同点不同码，互不覆盖。 */
+    private const val REQUEST_CODE_BACKUP = 2003
+
+    /** 调试闹钟专用请求码：避免前台兜底重排（主链 2001）把「N 秒后试一条」覆盖掉。 */
+    const val REQUEST_CODE_DEBUG = 2011
 
     /** 仅调试：让闹钟这条路绕过「两小时宽限 / 今天已提醒」直接发一条。 */
     const val EXTRA_FORCE = "force"

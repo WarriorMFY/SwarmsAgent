@@ -132,7 +132,7 @@ object ProactivePoke {
         val suffix = AgentPrompt.proactiveSuffix(LocalTime.now().format(CLOCK))
         val llm = LlmClient { store.value }
         val system = payload.system?.let { it + "\n\n" + suffix }
-        val reply = system?.let { llm.streamWithSystem(it, AgentPrompt.PROACTIVE_ASK) }
+        val reply = system?.let { llm.streamWithSystem(it, AgentPrompt.PROACTIVE_ASK, POKE_TEMPERATURE) }
             ?: llm.stream(payload.turns, payload.summary, AgentPrompt.PROACTIVE_ASK, suffix)
 
         val buffer = StringBuilder()
@@ -167,10 +167,14 @@ object ProactivePoke {
     }
 
     /**
-     * 模型回“静默”就是这一刻不该打扰。顺带认旧的“无/没有”和空串，
-     * 以免模型偶尔回到老习惯时把这两个字当成消息发出去；首尾的中文引号一并去掉。
+     * 模型回“静默”就是这一刻不该打扰。
+     *
+     * 主判是哨兵 token：提示词要求无需提醒时只回【静默】，带方括号模型很难把它当正文，
+     * 即使模型不听话把它塞进一句解释里（“……其实这会没要提醒的，【静默】”），contains 也能兜住。
+     * 同时保留旧的“静默/无/没有”精确匹配与空串，以免模型回到老习惯时漏判；首尾中文引号一并去掉。
      */
     private fun isSilent(text: String): Boolean {
+        if (text.contains("【静默】")) return true
         val core = text.trim().trimEnd('。', '.', '！', '!', '～', '~', '，', ',', '“', '”', '"')
         return core.isEmpty() || core == "静默" || core == "无" || core == "没有"
     }
@@ -222,6 +226,12 @@ object ProactivePoke {
 
     /** 场景提示词里填的“当前时间”：用真实时间，不用插槽时间。 */
     private val CLOCK = DateTimeFormatter.ofPattern("HH:mm")
+
+    /**
+     * poke 问模型时的采样温度：压到接近确定性，让“没得提醒就只回静默”更常被遵守，
+     * 降低模型把“静默”夹进一长句解释里、从而误发通知的概率。打字/语音通道仍是 0.6。
+     */
+    private const val POKE_TEMPERATURE = 0.1
 
     /** 两短一长：和系统默认通知的节奏差不多，不吓人。 */
     private val VIBRATE_PATTERN = longArrayOf(0L, 180L, 140L, 180L, 140L, 400L)
