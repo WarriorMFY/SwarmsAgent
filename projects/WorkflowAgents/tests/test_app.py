@@ -1,0 +1,887 @@
+"""接口与持久化自测：python tests/test_app.py"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER = ROOT / "server.py"
+
+
+class MockLLMHandler(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        auth = self.headers.get("Authorization", "")
+        model = payload.get("model", "")
+        if hasattr(self.server, "requests"):
+            self.server.requests.append(payload)
+
+        messages = payload.get("messages") or []
+        last_user = ""
+        if isinstance(messages, list):
+            for msg in reversed(messages):
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    last_user = str(msg.get("content") or "")
+                    break
+
+        def reply(status, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        if auth != "Bearer sk-valid-key" and not auth.startswith("Bearer sk-"):
+            return reply(401, {"error": {"message": "invalid api key"}})
+        if auth == "Bearer sk-invalid":
+            return reply(401, {"error": {"message": "Authentication Fails, invalid api key"}})
+        if model == "empty-reply":
+            return reply(200, {"model": model, "choices": [{"message": {"content": ""}}]})
+        if model == "broken-json":
+            body = b"not-json"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        reply_text = "通过" if last_user == "请只回复两个字：通过" or not last_user else (
+            "回复[" + " / ".join(
+                str(m.get("content") or "") for m in messages
+                if isinstance(m, dict) and m.get("role") == "system"
+            ) + "]:" + last_user
+            if any(isinstance(m, dict) and m.get("role") == "system" for m in messages)
+            else "回复:" + last_user
+        )
+        return reply(200, {
+            "model": model,
+            "choices": [{"message": {"role": "assistant", "content": reply_text}}],
+            "usage": {"total_tokens": 58},
+        })
+
+    def log_message(self, *args):  # noqa: D401
+        return
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Client:
+    def __init__(self, port: int):
+        self.port = port
+
+    def req(self, method: str, path: str, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        path = quote(path, safe="/%?=&")
+        headers = {}
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=data, headers=headers)
+        res = conn.getresponse()
+        raw = res.read()
+        conn.close()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception:
+            parsed = raw.decode("utf-8", errors="replace")
+        return res.status, parsed
+
+
+class AppTest(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.data_file = Path(self.tmpdir.name) / "data.json"
+        self.mock_server = ThreadingHTTPServer(("127.0.0.1", 0), MockLLMHandler)
+        self.mock_server.requests = []
+        self.mock_port = self.mock_server.server_address[1]
+        self.mock_thread = threading.Thread(target=self.mock_server.serve_forever, daemon=True)
+        self.mock_thread.start()
+        self.port = free_port()
+        self.proc = self._start(self.port, self.data_file)
+        self.c = Client(self.port)
+
+    def _start(self, port: int, data_file: Path):
+        env = os.environ.copy()
+        env["WF_MODEL_TEST_URL"] = f"http://127.0.0.1:{self.mock_port}/chat/completions"
+        env["WF_MODEL_TEST_TIMEOUT"] = "5"
+        env["WF_MODEL_RUN_TIMEOUT"] = "5"
+        proc = subprocess.Popen(
+            [sys.executable, str(SERVER), "--port", str(port), "--data", str(data_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(ROOT),
+            env=env,
+        )
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            try:
+                status, _ = Client(port).req("GET", "/api/state")
+                if status == 200:
+                    return proc
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("server failed to start")
+
+    def tearDown(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        for stream in (self.proc.stdout, self.proc.stderr) if self.proc else ():
+            if stream:
+                stream.close()
+        self.mock_server.shutdown()
+        self.mock_server.server_close()
+        self.tmpdir.cleanup()
+
+    # ---------- helpers ----------
+    def run_model_test(self, name="deepseek-flash", key="sk-valid-key"):
+        return self.c.req("POST", "/api/models/test", {"name": name, "key": key})
+
+    def add_model(self, name="deepseek-flash", key="sk-valid-key", token=None):
+        if token is None:
+            status, data = self.run_model_test(name, key)
+            if status != 200:
+                return status, data
+            token = data["testToken"]
+        return self.c.req("POST", "/api/models", {"name": name, "key": key, "testToken": token})
+
+    def update_model(self, old_name, name, key):
+        status, data = self.run_model_test(name, key)
+        if status != 200:
+            return status, data
+        return self.c.req("PUT", f"/api/models/{old_name}", {
+            "name": name, "key": key, "testToken": data["testToken"],
+        })
+
+    def add_prompt(self, content="你是导演"):
+        return self.c.req("POST", "/api/prompts", {"content": content})
+
+    def add_member(self, role="导演", prompt_ids=None, model="deepseek-flash"):
+        return self.c.req("POST", "/api/members", {
+            "role": role,
+            "rolePrompts": prompt_ids or [],
+            "modelId": model,
+        })
+
+    # ---------- tests ----------
+    def test_static_and_empty_state(self):
+        status, html = self.c.req("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("ATELIER", html)
+        status, css = self.c.req("GET", "/style.css")
+        self.assertEqual(status, 200)
+        self.assertIn("--gold", css)
+        status, js = self.c.req("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("/api/state", js)
+        status, state = self.c.req("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(state, {"prompts": [], "models": [], "members": [], "workflow": []})
+        # 路径穿越防护
+        status, _ = self.c.req("GET", "/../data.json")
+        self.assertEqual(status, 404)
+
+    def test_connectivity_gate_for_adding_model(self):
+        # 未经测试直接添加应被拒绝
+        status, err = self.c.req("POST", "/api/models", {
+            "name": "deepseek-flash", "key": "sk-valid-key",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("连通测试", err["error"])
+        self.c.req("POST", "/api/models", {
+            "name": "deepseek-flash", "key": "sk-valid-key", "testToken": "forged-token",
+        })[0]
+        self.assertEqual(self.c.req("GET", "/api/state")[1]["models"], [])
+
+        # 密钥无效导致连通测试失败，且不签发令牌
+        status, err = self.run_model_test("deepseek-flash", "sk-invalid")
+        self.assertEqual(status, 502)
+        self.assertIn("API 密钥无效", err["error"])
+        self.assertIn("HTTP 401", err["error"])
+
+        # 无有效回复 / 返回格式异常 也判定失败
+        status, err = self.run_model_test("empty-reply", "sk-valid-key")
+        self.assertEqual(status, 502)
+        self.assertIn("未返回有效回复", err["error"])
+        status, err = self.run_model_test("broken-json", "sk-valid-key")
+        self.assertEqual(status, 502)
+        self.assertIn("格式异常", err["error"])
+
+        # 缺少字段
+        status, _ = self.c.req("POST", "/api/models/test", {"name": "deepseek-flash", "key": "  "})
+        self.assertEqual(status, 400)
+
+        # 测试通过 -> 返回回复与一次性令牌
+        status, result = self.run_model_test("deepseek-flash", "sk-valid-key")
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reply"], "通过")
+        self.assertEqual(result["prompt"], "请只回复两个字：通过")
+        self.assertIsInstance(result["latencyMs"], int)
+        token = result["testToken"]
+        self.assertTrue(token)
+
+        # 令牌与名称/密钥绑定：换了密钥不能复用
+        status, err = self.add_model("deepseek-flash", "sk-other", token=token)
+        self.assertEqual(status, 400)
+        self.assertIn("变更", err["error"])
+        # 令牌不能跨模型名称使用
+        status, err = self.add_model("deepseek-pro", "sk-valid-key", token=token)
+        self.assertEqual(status, 400)
+
+        # 正确的令牌可以添加一次
+        status, state = self.add_model("deepseek-flash", "sk-valid-key", token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(state["models"]), 1)
+
+        # 令牌一次性：删除模型后也不能重复使用旧令牌
+        self.c.req("DELETE", "/api/models/deepseek-flash")
+        status, err = self.add_model("deepseek-flash", "sk-valid-key", token=token)
+        self.assertEqual(status, 400)
+        self.assertIn("连通测试", err["error"])
+        self.assertEqual(self.c.req("GET", "/api/state")[1]["models"], [])
+
+    def test_model_crud_and_validation(self):
+        status, _ = self.add_model(name="", key="k")
+        self.assertEqual(status, 400)
+        status, _ = self.add_model(name="m1", key="   ")
+        self.assertEqual(status, 400)
+        status, state = self.add_model("deepseek-flash", "sk-abcdef123456")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["models"][0], {"name": "deepseek-flash", "key": "sk-abcdef123456"})
+        status, err = self.add_model("deepseek-flash", "sk-other")
+        self.assertEqual(status, 409)
+        self.assertIn("已存在", err["error"])
+        # 未修改名称与密钥时不需重新测试
+        status, state = self.c.req("PUT", "/api/models/deepseek-flash", {
+            "name": "deepseek-flash", "key": "sk-abcdef123456",
+        })
+        self.assertEqual(status, 200)
+        # 修改配置需先通过连通测试
+        status, err = self.c.req("PUT", "/api/models/deepseek-flash", {"name": "deepseek-v3", "key": "sk-new"})
+        self.assertEqual(status, 400)
+        self.assertIn("连通测试", err["error"])
+        status, state = self.update_model("deepseek-flash", "deepseek-v3", "sk-new")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["models"][0]["name"], "deepseek-v3")
+        status, _ = self.c.req("DELETE", "/api/models/nope")
+        self.assertEqual(status, 404)
+        status, state = self.c.req("DELETE", "/api/models/deepseek-v3")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["models"], [])
+
+    def test_prompt_hash_and_crud(self):
+        content = "你是导演，负责统筹全局。"
+        status, state = self.add_prompt(content)
+        self.assertEqual(status, 200)
+        expected = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        self.assertEqual(state["prompts"], [{"id": expected, "content": content}])
+        status, _ = self.add_prompt(content)
+        self.assertEqual(status, 409)
+        status, _ = self.add_prompt("   ")
+        self.assertEqual(status, 400)
+        new_content = content + "!"
+        status, state = self.c.req("PUT", f"/api/prompts/{expected}", {"content": new_content})
+        self.assertEqual(status, 200)
+        new_id = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        self.assertEqual(state["prompts"][0]["id"], new_id)
+        status, _ = self.c.req("DELETE", f"/api/prompts/{expected}")
+        self.assertEqual(status, 404)
+        status, state = self.c.req("DELETE", f"/api/prompts/{new_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["prompts"], [])
+
+    def test_member_references_and_rename_sync(self):
+        self.add_model("deepseek-flash", "sk-1")
+        self.add_model("deepseek-pro", "sk-2")
+        _, s = self.add_prompt("prompt-A")
+        pid_a = s["prompts"][0]["id"]
+        _, s = self.add_prompt("prompt-B")
+        pid_b = s["prompts"][1]["id"]
+
+        status, _ = self.add_member("导演", [pid_a], "missing-model")
+        self.assertEqual(status, 400)
+        status, _ = self.add_member("导演", ["deadbeef"], "deepseek-flash")
+        self.assertEqual(status, 400)
+        status, _ = self.add_member("导演", [pid_a], "deepseek-flash")
+        self.assertEqual(status, 200)
+        status, state = self.c.req("GET", "/api/state")
+        self.assertEqual(state["members"][0]["rolePrompts"], [pid_a])
+        self.c.req("DELETE", "/api/members/" + "导演")
+
+        # 正式创建（重复的提示词 ID 自动去重）
+        status, state = self.add_member("导演", [pid_a, pid_a], "deepseek-flash")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["members"][0]["rolePrompts"], [pid_a])
+        status, _ = self.add_member("导演", [], "deepseek-flash")
+        self.assertEqual(status, 409)
+        status, state = self.add_member("产品经理", [pid_b], "deepseek-pro")
+        self.assertEqual(status, 200)
+
+        # 模型被引用不可删；重命名同步到成员
+        status, err = self.c.req("DELETE", "/api/models/deepseek-flash")
+        self.assertEqual(status, 409)
+        self.assertIn("导演", err["error"])
+        status, state = self.update_model("deepseek-flash", "deepseek-v3", "sk-1")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["members"][0]["modelId"], "deepseek-v3")
+        self.assertEqual(state["members"][1]["modelId"], "deepseek-pro")
+
+        # 提示词被引用不可删；编辑内容后 ID 变化且成员引用同步
+        status, _ = self.c.req("DELETE", f"/api/prompts/{pid_a}")
+        self.assertEqual(status, 409)
+        status, state = self.c.req("PUT", f"/api/prompts/{pid_a}", {"content": "prompt-A-v2"})
+        self.assertEqual(status, 200)
+        new_a = hashlib.sha256("prompt-A-v2".encode("utf-8")).hexdigest()
+        self.assertEqual(state["members"][0]["rolePrompts"], [new_a])
+        self.assertEqual(state["members"][1]["rolePrompts"], [pid_b])
+
+        # 编辑成员：非法引用被拒绝
+        status, _ = self.c.req("PUT", "/api/members/导演", {"modelId": "nope"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("PUT", "/api/members/导演", {"rolePrompts": ["nope"]})
+        self.assertEqual(status, 400)
+        status, state = self.c.req("PUT", "/api/members/导演", {
+            "role": "产品经理", "modelId": "deepseek-v3", "rolePrompts": [new_a],
+        })
+        self.assertEqual(status, 409)
+
+        # 解除引用后可删除
+        status, state = self.c.req("PUT", "/api/members/导演", {"rolePrompts": []})
+        self.assertEqual(status, 200)
+        status, state = self.c.req("DELETE", f"/api/prompts/{new_a}")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(state["prompts"]), 1)
+
+    def test_workflow_nodes_and_cascades(self):
+        # 无成员时不可建节点
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 400)
+
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("p")
+        pid = s["prompts"][0]["id"]
+        self.add_member("导演", [pid], "deepseek-flash")
+        self.add_member("产品经理", [pid], "deepseek-flash")
+        self.add_member("编剧", [pid], "deepseek-flash")
+
+        # 校验成员 / 任务提示词 / from / to
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "不存在"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "nodePromptIds": ["deadbeef"]})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "nodePromptIds": "deadbeef"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "from": "ShowUser"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "to": "UserInput"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "from": "node-1"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "taskMaxTokens": 0})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "taskMaxTokens": -5})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "taskMaxTokens": "abc"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "taskMaxTokens": 1.5})
+        self.assertEqual(status, 400)
+
+        # 默认值：UserInput -> ShowUser，nodePromptIds 为空列表，taskMaxTokens 默认 1024
+        status, state = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"], [{
+            "id": "node-1", "memberId": "导演", "nodePromptIds": [],
+            "taskMaxTokens": 1024, "from": "UserInput", "to": "ShowUser",
+        }])
+
+        # 引用已有节点与任务提示词
+        status, state = self.c.req("POST", "/api/workflow", {
+            "memberId": "产品经理", "nodePromptIds": [pid], "from": "UserInput", "to": "node-1",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][1], {
+            "id": "node-2", "memberId": "产品经理", "nodePromptIds": [pid],
+            "taskMaxTokens": 1024, "from": "UserInput", "to": "node-1",
+        })
+
+        # 更新节点：自身引用 / 非法引用被拒绝
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"from": "node-1"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"to": "node-1"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"from": "ShowUser"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"from": "node-2", "to": "node-2"})
+        self.assertEqual(status, 400)
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {
+            "memberId": "编剧", "nodePromptIds": [pid], "taskMaxTokens": 2048,
+            "from": "node-2", "to": "ShowUser",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0], {
+            "id": "node-1", "memberId": "编剧", "nodePromptIds": [pid],
+            "taskMaxTokens": 2048, "from": "node-2", "to": "ShowUser",
+        })
+
+        # 提示词内容变更：节点 nodePromptIds 与成员引用同步
+        status, state = self.c.req("PUT", f"/api/prompts/{pid}", {"content": "p2"})
+        self.assertEqual(status, 200)
+        new_pid = hashlib.sha256("p2".encode("utf-8")).hexdigest()
+        self.assertEqual(state["workflow"][0]["nodePromptIds"], [new_pid])
+        status, _ = self.c.req("DELETE", f"/api/prompts/{new_pid}")
+        self.assertEqual(status, 409)
+
+        # 成员重命名同步节点 memberId；被节点引用时不可删
+        status, state = self.c.req("PUT", "/api/members/编剧", {"role": "总编剧"})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0]["memberId"], "总编剧")
+        status, err = self.c.req("DELETE", "/api/members/总编剧")
+        self.assertEqual(status, 409)
+        self.assertIn("node-1", err["error"])
+
+        # 被其他节点引用时不可删节点
+        status, err = self.c.req("DELETE", "/api/workflow/node-1")
+        self.assertEqual(status, 409)
+        self.assertIn("node-2", err["error"])
+
+        # 解除引用后删除，节点 ID 复用最小可用值
+        status, state = self.c.req("PUT", "/api/workflow/node-2", {"to": "ShowUser"})
+        self.assertEqual(status, 200)
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {"from": "UserInput", "nodePromptIds": []})
+        self.assertEqual(status, 200)
+        status, state = self.c.req("DELETE", "/api/workflow/node-1")
+        self.assertEqual(status, 200)
+        self.assertEqual([n["id"] for n in state["workflow"]], ["node-2"])
+        status, state = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][-1]["id"], "node-1")
+
+        # 不再被节点引用后可删除成员
+        status, state = self.c.req("DELETE", "/api/members/总编剧")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(state["members"]), 2)
+
+    def test_node_task_prompt_add_and_list(self):
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("角色提示词")
+        role_pid = s["prompts"][0]["id"]
+        self.add_member("导演", [role_pid], "deepseek-flash")
+
+        # 创建节点时直接输入任务提示词：自动入库并绑定（列表结构）
+        content_a = "请撰写分镜脚本。"
+        pid_a = hashlib.sha256(content_a.encode("utf-8")).hexdigest()
+        status, state = self.c.req("POST", "/api/workflow", {
+            "memberId": "导演", "nodePromptContent": f"  {content_a}  ",
+        })
+        self.assertEqual(status, 200)
+        self.assertIn({"id": pid_a, "content": content_a}, state["prompts"])
+        self.assertEqual(state["workflow"][0]["nodePromptIds"], [pid_a])
+
+        # 再次提交相同内容：复用已有提示词，不重复入库与绑定
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {
+            "nodePromptContent": content_a,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual([p for p in state["prompts"] if p["id"] == pid_a], [{"id": pid_a, "content": content_a}])
+        self.assertEqual(state["workflow"][0]["nodePromptIds"], [pid_a])
+
+        # 多选列表：可绑定多个任务提示词，且自动去重
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {
+            "nodePromptIds": [pid_a, role_pid, pid_a],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0]["nodePromptIds"], [pid_a, role_pid])
+
+        # 追加新增提示词：保留已勾选列表并追加
+        content_b = "结尾加一句旁白。"
+        pid_b = hashlib.sha256(content_b.encode("utf-8")).hexdigest()
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {
+            "nodePromptIds": [pid_a], "nodePromptContent": content_b,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0]["nodePromptIds"], [pid_a, pid_b])
+        self.assertIn({"id": pid_b, "content": content_b}, state["prompts"])
+
+        # 校验：非列表 / 不存在 ID / 非文本内容
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"nodePromptIds": "x"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"nodePromptIds": ["nope"]})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"nodePromptContent": 123})
+        self.assertEqual(status, 400)
+
+        # 提示词被节点列表引用时不可删；修改内容同步列表内引用
+        status, err = self.c.req("DELETE", f"/api/prompts/{pid_b}")
+        self.assertEqual(status, 409)
+        self.assertIn("node-1", err["error"])
+        new_content = content_b + "（修订）"
+        new_pid_b = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        status, state = self.c.req("PUT", f"/api/prompts/{pid_b}", {"content": new_content})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0]["nodePromptIds"], [pid_a, new_pid_b])
+
+    def test_legacy_workflow_migration(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("wf_server", SERVER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        legacy_file = Path(self.tmpdir.name) / "legacy.json"
+        legacy_file.write_text(json.dumps({
+            "prompts": [], "models": [], "members": [],
+            "workflow": [{"id": "conn-1", "from": "产品经理", "to": "导演"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        store = module.Store(legacy_file)
+        self.assertEqual(store.snapshot()["workflow"], [
+            {"id": "node-1", "memberId": "产品经理", "nodePromptIds": [], "taskMaxTokens": 1024, "from": "UserInput", "to": "node-2"},
+            {"id": "node-2", "memberId": "导演", "nodePromptIds": [], "taskMaxTokens": 1024, "from": "node-1", "to": "ShowUser"},
+        ])
+        raw = json.loads(legacy_file.read_text(encoding="utf-8"))
+        self.assertEqual(raw["workflow"][0]["memberId"], "产品经理")
+        self.assertEqual(raw["workflow"][0]["taskMaxTokens"], 1024)
+
+        # 节点旧字段 nodePromptId（字符串）迁移为 nodePromptIds（列表）
+        node_legacy = Path(self.tmpdir.name) / "legacy_node_prompt.json"
+        node_legacy.write_text(json.dumps({
+            "prompts": [{"id": "p1", "content": "任务"}],
+            "models": [], "members": [],
+            "workflow": [{
+                "id": "node-1", "memberId": "导演", "nodePromptId": "p1",
+                "from": "UserInput", "to": "ShowUser",
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        store2 = module.Store(node_legacy)
+        self.assertEqual(store2.snapshot()["workflow"][0]["nodePromptIds"], ["p1"])
+        raw2 = json.loads(node_legacy.read_text(encoding="utf-8"))
+        self.assertNotIn("nodePromptId", raw2["workflow"][0])
+        self.assertEqual(raw2["workflow"][0]["nodePromptIds"], ["p1"])
+        self.assertEqual(raw2["workflow"][0]["taskMaxTokens"], 1024)
+
+    def test_member_prompt_content_upsert(self):
+        self.add_model("deepseek-flash", "sk-1")
+        content = "你是导演，负责统筹全局。"
+        pid = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+        # 新增成员时直接输入角色提示词：自动入库并绑定
+        status, state = self.c.req("POST", "/api/members", {
+            "role": "导演", "modelId": "deepseek-flash", "promptContent": f"  {content}  ",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["prompts"], [{"id": pid, "content": content}])
+        self.assertEqual(state["members"][0]["rolePrompts"], [pid])
+
+        # 相同提示词内容复用已有条目，不重复入库
+        status, state = self.c.req("POST", "/api/members", {
+            "role": "编剧", "modelId": "deepseek-flash", "promptContent": content,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(len(state["prompts"]), 1)
+        self.assertEqual(state["members"][1]["rolePrompts"], [pid])
+
+        # 空提示词不绑定
+        status, state = self.c.req("POST", "/api/members", {
+            "role": "摄影", "modelId": "deepseek-flash", "promptContent": "   ",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["members"][2]["rolePrompts"], [])
+
+        # 编辑成员时修改提示词内容：新内容入库，成员绑定更新
+        new_content = "你是导演，负责统筹全局与节奏。"
+        new_pid = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+        status, state = self.c.req("PUT", "/api/members/导演", {"promptContent": new_content})
+        self.assertEqual(status, 200)
+        self.assertIn({"id": new_pid, "content": new_content}, state["prompts"])
+        self.assertEqual(state["members"][0]["rolePrompts"], [new_pid])
+
+        # 清空提示词解除绑定
+        status, state = self.c.req("PUT", "/api/members/导演", {"promptContent": ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["members"][0]["rolePrompts"], [])
+
+        # 非文本提示词被拒绝
+        status, _ = self.c.req("POST", "/api/members", {
+            "role": "制片", "modelId": "deepseek-flash", "promptContent": 123,
+        })
+        self.assertEqual(status, 400)
+
+    def test_node_log_file(self):
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(status, 200)
+        self.assertEqual(logs, {})
+        log_file = self.data_file.parent / "log.json"
+        self.assertTrue(log_file.exists())
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), {})
+
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("p")
+        pid = s["prompts"][0]["id"]
+        self.add_member("导演", [pid], "deepseek-flash")
+        self.add_member("摄影", [pid], "deepseek-flash")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 200)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "摄影"})
+        self.assertEqual(status, 200)
+
+        # 未知节点 / 缺少字段 / 空文本 / 非文本
+        status, _ = self.c.req("POST", "/api/workflow/node-9/logs", {
+            "inputPrompt": "in", "outputPrompt": "out",
+        })
+        self.assertEqual(status, 404)
+        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {"inputPrompt": "in"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {
+            "inputPrompt": "in", "outputPrompt": "   ",
+        })
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {
+            "inputPrompt": 123, "outputPrompt": "out",
+        })
+        self.assertEqual(status, 400)
+
+        # 追加记录：按节点 ID 归档，写入独立 log.json
+        status, logs = self.c.req("POST", "/api/workflow/node-1/logs", {
+            "inputPrompt": "  写一份拍摄计划  ", "outputPrompt": "场景一：开场",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(logs, {"node-1": [{
+            "inputPrompt": "写一份拍摄计划", "outputPrompt": "场景一：开场",
+        }]})
+        status, logs = self.c.req("POST", "/api/workflow/node-1/logs", {
+            "inputPrompt": "补充镜头", "outputPrompt": "镜头二：特写",
+        })
+        self.assertEqual(status, 200)
+        status, logs = self.c.req("POST", "/api/workflow/node-2/logs", {
+            "inputPrompt": "评审", "outputPrompt": "通过",
+        })
+        self.assertEqual(status, 200)
+        expected = {
+            "node-1": [
+                {"inputPrompt": "写一份拍摄计划", "outputPrompt": "场景一：开场"},
+                {"inputPrompt": "补充镜头", "outputPrompt": "镜头二：特写"},
+            ],
+            "node-2": [{"inputPrompt": "评审", "outputPrompt": "通过"}],
+        }
+        self.assertEqual(logs, expected)
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), expected)
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(logs, expected)
+        # data.json 不包含运行记录
+        raw = json.loads(self.data_file.read_text(encoding="utf-8"))
+        self.assertEqual(list(raw.keys()), list(FIELDS_ORDER))
+
+        # 删除节点同步清理其日志
+        status, _ = self.c.req("DELETE", "/api/workflow/node-2")
+        self.assertEqual(status, 200)
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(logs, {"node-1": expected["node-1"]})
+        self.assertEqual(
+            json.loads(log_file.read_text(encoding="utf-8")),
+            {"node-1": expected["node-1"]},
+        )
+
+        # 重启后从 log.json 恢复
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream:
+                stream.close()
+        self.proc = None
+        port2 = free_port()
+        proc2 = self._start(port2, self.data_file)
+        try:
+            status, logs = Client(port2).req("GET", "/api/log")
+            self.assertEqual(status, 200)
+            self.assertEqual(logs, {"node-1": expected["node-1"]})
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=5)
+            for stream in (proc2.stdout, proc2.stderr):
+                if stream:
+                    stream.close()
+
+    def test_workflow_run_and_logs(self):
+        # 缺少输入提示词 / 无节点
+        status, _ = self.c.req("POST", "/api/workflow/run", {"input": "   "})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow/run", {"input": "任务"})
+        self.assertEqual(status, 400)
+
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("你是导演，负责统筹全局。")
+        role_pid = s["prompts"][0]["id"]
+        _, s = self.add_prompt("你是编剧，负责台词。")
+        writer_pid = s["prompts"][1]["id"]
+        _, s = self.add_prompt("请输出一份拍摄计划。")
+        task_pid = s["prompts"][2]["id"]
+        _, s = self.add_prompt("请确保节奏紧凑。")
+        extra_pid = s["prompts"][3]["id"]
+        self.add_member("导演", [role_pid], "deepseek-flash")
+        self.add_member("编剧", [writer_pid], "deepseek-flash")
+
+        # 建立链：node-1（导演，带两个任务提示词）-> node-2（编剧）-> ShowUser
+        status, _ = self.c.req("POST", "/api/workflow", {
+            "memberId": "导演", "nodePromptIds": [task_pid, extra_pid],
+        })
+        self.assertEqual(status, 200)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "编剧"})
+        self.assertEqual(status, 200)
+        status, state = self.c.req("PUT", "/api/workflow/node-2", {"from": "node-1"})
+        self.assertEqual(status, 200)
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {"to": "node-2"})
+        self.assertEqual(status, 200)
+
+        self.mock_server.requests.clear()
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "  写一份拍摄计划  "})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        self.assertEqual([step["id"] for step in result["steps"]], ["node-1", "node-2"])
+
+        out1 = "回复[你是导演，负责统筹全局。\n\n请输出一份拍摄计划。\n\n请确保节奏紧凑。]:写一份拍摄计划"
+        out2 = f"回复[你是编剧，负责台词。]:{out1}"
+        self.assertEqual(result["output"], out2)
+        self.assertEqual(result["steps"][0]["outputPrompt"], out1)
+        self.assertEqual(result["steps"][1]["outputPrompt"], out2)
+
+        # 运行请求：节点角色提示词 + 任务提示词作为 system，上游输出作为下游 user 输入
+        self.assertEqual(len(self.mock_server.requests), 2)
+        self.assertEqual(self.mock_server.requests[0]["max_tokens"], 1024)
+        self.assertEqual(self.mock_server.requests[1]["max_tokens"], 1024)
+        first_msgs = self.mock_server.requests[0]["messages"]
+        self.assertEqual(first_msgs[0], {
+            "role": "system",
+            "content": "你是导演，负责统筹全局。\n\n请输出一份拍摄计划。\n\n请确保节奏紧凑。",
+        })
+        self.assertEqual(first_msgs[1], {"role": "user", "content": "写一份拍摄计划"})
+        second_msgs = self.mock_server.requests[1]["messages"]
+        self.assertEqual(second_msgs[0], {"role": "system", "content": "你是编剧，负责台词。"})
+        self.assertEqual(second_msgs[1], {"role": "user", "content": out1})
+
+        # 运行记录按节点 ID 写入 log.json，与 data.json 分离
+        log_file = self.data_file.parent / "log.json"
+        expected_logs = {
+            "node-1": [{
+                "inputPrompt": "你是导演，负责统筹全局。\n\n请输出一份拍摄计划。\n\n请确保节奏紧凑。\n\n写一份拍摄计划",
+                "outputPrompt": out1,
+            }],
+            "node-2": [{
+                "inputPrompt": f"你是编剧，负责台词。\n\n{out1}",
+                "outputPrompt": out2,
+            }],
+        }
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(status, 200)
+        self.assertEqual(logs, expected_logs)
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), expected_logs)
+        raw = json.loads(self.data_file.read_text(encoding="utf-8"))
+        self.assertEqual(list(raw.keys()), list(FIELDS_ORDER))
+
+        # 再次运行追加记录，并按节点 taskMaxTokens 传递 max_tokens
+        status, _ = self.c.req("PUT", "/api/workflow/node-2", {"taskMaxTokens": 2048})
+        self.assertEqual(status, 200)
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "第二个任务"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.mock_server.requests[-1]["max_tokens"], 2048)
+        self.assertEqual(len(self.c.req("GET", "/api/log")[1]["node-1"]), 2)
+
+        # 第三个节点：验证成环时拒绝运行（node-1 -> node-2 -> node-3 -> node-1）
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 200)
+        status, _ = self.c.req("PUT", "/api/workflow/node-3", {"from": "node-2"})
+        self.assertEqual(status, 200)
+        status, _ = self.c.req("PUT", "/api/workflow/node-2", {"to": "node-3"})
+        self.assertEqual(status, 200)
+        status, _ = self.c.req("PUT", "/api/workflow/node-3", {"to": "node-1"})
+        self.assertEqual(status, 200)
+        status, err = self.c.req("POST", "/api/workflow/run", {"input": "环测试"})
+        self.assertEqual(status, 400)
+        self.assertIn("环", err["error"])
+
+    def test_persistence_and_restart(self):
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("持久化测试")
+        pid = s["prompts"][0]["id"]
+        self.add_member("导演", [pid], "deepseek-flash")
+        self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        status, state = self.c.req("GET", "/api/state")
+
+        raw = json.loads(self.data_file.read_text(encoding="utf-8"))
+        self.assertEqual(raw, state)
+        self.assertTrue(list(FIELDS_ORDER) == list(raw.keys()))
+
+        # 重启后数据保持一致
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
+        for stream in (self.proc.stdout, self.proc.stderr):
+            if stream:
+                stream.close()
+        self.proc = None
+        port2 = free_port()
+        proc2 = self._start(port2, self.data_file)
+        try:
+            status, state2 = Client(port2).req("GET", "/api/state")
+            self.assertEqual(status, 200)
+            self.assertEqual(state2, state)
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=5)
+            for stream in (proc2.stdout, proc2.stderr):
+                if stream:
+                    stream.close()
+
+    def test_concurrent_writes_stay_consistent(self):
+        results = []
+        lock = threading.Lock()
+
+        def worker(i):
+            ts, data = self.run_model_test(f"m-{i}", f"sk-{i}")
+            if ts != 200:
+                with lock:
+                    results.append(ts)
+                return
+            status, _ = self.c.req("POST", "/api/models", {
+                "name": f"m-{i}", "key": f"sk-{i}", "testToken": data["testToken"],
+            })
+            with lock:
+                results.append(status)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(results, [200] * 12)
+        status, state = self.c.req("GET", "/api/state")
+        self.assertEqual(len(state["models"]), 12)
+        raw = json.loads(self.data_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(raw["models"]), 12)
+
+
+FIELDS_ORDER = ("prompts", "models", "members", "workflow")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,1017 @@
+#!/usr/bin/env python3
+"""提示词工程工作台后端：以单个 JSON 文件为唯一数据源，仅使用标准库。"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import mimetypes
+import os
+import secrets
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+BASE_DIR = Path(__file__).resolve().parent
+WEB_DIR = BASE_DIR / "web"
+DEFAULT_DATA_FILE = BASE_DIR / "data.json"
+
+MODEL_TEST_URL = os.environ.get(
+    "WF_MODEL_TEST_URL", "https://api.deepseek.com/chat/completions"
+)
+MODEL_TEST_PROMPT = "请只回复两个字：通过"
+MODEL_TEST_TIMEOUT = float(os.environ.get("WF_MODEL_TEST_TIMEOUT", "30"))
+MODEL_RUN_TIMEOUT = float(os.environ.get("WF_MODEL_RUN_TIMEOUT", "120"))
+MODEL_RUN_MAX_TOKENS = int(os.environ.get("WF_MODEL_RUN_MAX_TOKENS", "8192"))
+DEFAULT_TASK_MAX_TOKENS = 1024
+TEST_TOKEN_TTL = 600
+
+FIELDS = ("prompts", "models", "members", "workflow")
+
+USER_INPUT = "UserInput"
+SHOW_USER = "ShowUser"
+
+
+def _migrate_workflow(items: list) -> list:
+    """兼容旧版连线结构 {id, from: role, to: role}，转换为节点对象。"""
+    if not items or all(isinstance(item, dict) and "memberId" in item for item in items):
+        return items
+    roles: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for role in (item.get("from"), item.get("to")):
+            if isinstance(role, str) and role and role not in roles:
+                roles.append(role)
+    nodes = []
+    for index, role in enumerate(roles):
+        nodes.append({
+            "id": f"node-{index + 1}",
+            "memberId": role,
+            "nodePromptIds": [],
+            "from": USER_INPUT if index == 0 else f"node-{index}",
+            "to": SHOW_USER if index == len(roles) - 1 else f"node-{index + 2}",
+        })
+    return nodes
+
+
+def _normalize_node_prompts(items: list) -> bool:
+    """将旧版 nodePromptId（字符串）字段迁移为 nodePromptIds（列表）。"""
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if "nodePromptId" in item:
+            legacy = item.pop("nodePromptId")
+            if not isinstance(item.get("nodePromptIds"), list):
+                if isinstance(legacy, str) and legacy:
+                    item["nodePromptIds"] = [legacy]
+                elif isinstance(legacy, list):
+                    item["nodePromptIds"] = [
+                        pid for pid in legacy if isinstance(pid, str) and pid
+                    ]
+                else:
+                    item["nodePromptIds"] = []
+            changed = True
+        elif not isinstance(item.get("nodePromptIds"), list):
+            item["nodePromptIds"] = []
+            changed = True
+    return changed
+
+
+def _normalize_node_budget(items: list) -> bool:
+    """为缺少任务最大token预算的节点写入默认值。"""
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        budget = item.get("taskMaxTokens")
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
+            item["taskMaxTokens"] = DEFAULT_TASK_MAX_TOKENS
+            changed = True
+    return changed
+
+
+def credential_fingerprint(name: str, key: str) -> str:
+    return hashlib.sha256(f"{name}\0{key}".encode("utf-8")).hexdigest()
+
+
+def _chat(
+    model_name: str,
+    api_key: str,
+    messages: list,
+    *,
+    timeout: float,
+    max_tokens: int,
+    temperature: float = 0.0,
+    timeout_label: str = "连通测试",
+    empty_reply_message: str = "模型未返回有效回复，连通测试未通过",
+) -> dict:
+    """向模型发送一次真实对话请求，返回回复内容；失败抛出 ApiError。"""
+    payload = {
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    request = urllib.request.Request(
+        MODEL_TEST_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "PromptAtelier/1.0",
+        },
+        method="POST",
+    )
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = _provider_error_detail(exc)
+        hints = {
+            400: "请求参数有误",
+            401: "API 密钥无效或已过期",
+            402: "账户余额不足",
+            403: "无权访问该模型",
+            404: "模型不存在或接口地址有误",
+            429: "请求过于频繁，请稍后重试",
+        }
+        hint = hints.get(exc.code, "模型服务返回错误" if exc.code < 500 else "模型服务暂时不可用")
+        message = f"{hint} (HTTP {exc.code})"
+        if detail:
+            message += f"：{detail}"
+        raise ApiError(502, message)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+            raise ApiError(502, f"{timeout_label}超时（{timeout:g}s），请检查网络或接口地址")
+        raise ApiError(502, f"无法连接到模型服务：{reason}")
+    latency_ms = int((time.monotonic() - started) * 1000)
+    try:
+        data = json.loads(raw)
+        choice = data["choices"][0]
+        message = choice["message"]
+        reply = str(message.get("content") or "").strip()
+        finish_reason = choice.get("finish_reason")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        raise ApiError(502, "模型服务返回格式异常，无法解析回复")
+    if not reply:
+        if finish_reason == "length":
+            raise ApiError(
+                502,
+                f"{empty_reply_message}：已达到最大输出 token（max_tokens={max_tokens}），"
+                "模型可能把额度耗在推理过程中，请调大 token 预算",
+            )
+        raise ApiError(502, empty_reply_message)
+    return {
+        "reply": reply,
+        "latencyMs": latency_ms,
+        "model": data.get("model") or model_name,
+        "finishReason": finish_reason,
+    }
+
+
+def chat_completion(model_name: str, api_key: str) -> dict:
+    """连通测试：发送固定提示词并校验模型回复。"""
+    return _chat(
+        model_name,
+        api_key,
+        [{"role": "user", "content": MODEL_TEST_PROMPT}],
+        timeout=MODEL_TEST_TIMEOUT,
+        max_tokens=512,
+    )
+
+
+def chat_run(model_name: str, api_key: str, messages: list, max_tokens: int = MODEL_RUN_MAX_TOKENS) -> dict:
+    """工作流节点执行：发送对话消息并返回模型回复。"""
+    return _chat(
+        model_name,
+        api_key,
+        messages,
+        timeout=MODEL_RUN_TIMEOUT,
+        max_tokens=max_tokens,
+        temperature=0.7,
+        timeout_label="模型请求",
+        empty_reply_message="模型未返回有效回复",
+    )
+
+
+def _provider_error_detail(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        err = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(err, dict):
+            text = err.get("message") or err.get("code") or ""
+        else:
+            text = str(err or parsed.get("message") or "")
+        return str(text).strip()[:200]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def empty_state() -> dict:
+    return {field: [] for field in FIELDS}
+
+
+def prompt_id(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def clean_text(value, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, f"{field}不能为空")
+    return value.strip()
+
+
+class Store:
+    def __init__(self, path: Path, log_path: Path | None = None):
+        self.path = Path(path)
+        self.log_path = Path(log_path) if log_path else self.path.parent / "log.json"
+        self.lock = threading.RLock()
+        self._test_tokens: dict[str, dict] = {}
+        self.data = self._load()
+        self.logs = self._load_logs()
+
+    # ---------- connectivity test tokens ----------
+    def _prune_tokens(self) -> None:
+        now = time.time()
+        for token in [t for t, info in self._test_tokens.items() if info["expires"] < now]:
+            self._test_tokens.pop(token, None)
+
+    def issue_test_token(self, name: str, key: str) -> str:
+        with self.lock:
+            self._prune_tokens()
+            token = secrets.token_urlsafe(24)
+            self._test_tokens[token] = {
+                "fingerprint": credential_fingerprint(name, key),
+                "expires": time.time() + TEST_TOKEN_TTL,
+            }
+            return token
+
+    def _verify_test_token(self, token, name: str, key: str) -> str:
+        self._prune_tokens()
+        if not isinstance(token, str) or token not in self._test_tokens:
+            raise ApiError(400, "请先完成「进行对话-回复」连通测试并通过")
+        if self._test_tokens[token]["fingerprint"] != credential_fingerprint(name, key):
+            raise ApiError(400, "模型名称或密钥已变更，请重新进行连通测试")
+        return token
+
+    def test_model(self, payload: dict) -> dict:
+        name = clean_text(payload.get("name"), "模型名称")
+        key = clean_text(payload.get("key"), "API 密钥")
+        result = chat_completion(name, key)
+        token = self.issue_test_token(name, key)
+        return {
+            "ok": True,
+            "prompt": MODEL_TEST_PROMPT,
+            "reply": result["reply"],
+            "latencyMs": result["latencyMs"],
+            "testToken": token,
+        }
+
+    # ---------- persistence ----------
+    def _load(self) -> dict:
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            data = empty_state()
+            self._write(data)
+            return data
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"数据文件不是合法 JSON：{self.path} ({exc})") from exc
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"数据文件顶层必须是对象：{self.path}")
+        data = {}
+        for field in FIELDS:
+            value = raw.get(field, [])
+            if value is None:
+                value = []
+            if not isinstance(value, list):
+                raise RuntimeError(f"数据文件字段 {field} 必须是列表：{self.path}")
+            data[field] = value
+        migrated = _migrate_workflow(data["workflow"])
+        changed = migrated is not data["workflow"]
+        if changed:
+            data["workflow"] = migrated
+        if _normalize_node_prompts(data["workflow"]):
+            changed = True
+        if _normalize_node_budget(data["workflow"]):
+            changed = True
+        if changed:
+            self._write(data)
+        return data
+
+    def _load_logs(self) -> dict:
+        if not self.log_path.exists() or self.log_path.stat().st_size == 0:
+            logs = {}
+            self._write_logs(logs)
+            return logs
+        try:
+            raw = json.loads(self.log_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"日志文件不是合法 JSON：{self.log_path} ({exc})") from exc
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"日志文件顶层必须是对象：{self.log_path}")
+        logs: dict[str, list] = {}
+        for node_id, records in raw.items():
+            if records is None:
+                records = []
+            if not isinstance(records, list):
+                raise RuntimeError(f"日志文件字段 {node_id} 必须是列表：{self.log_path}")
+            logs[str(node_id)] = records
+        return logs
+
+    def _atomic_write(self, path: Path, data: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _write(self, data: dict) -> None:
+        self._atomic_write(self.path, data)
+
+    def _write_logs(self, logs: dict) -> None:
+        self._atomic_write(self.log_path, logs)
+
+    def _commit(self) -> dict:
+        self._write(self.data)
+        return copy.deepcopy(self.data)
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return copy.deepcopy(self.data)
+
+    def logs_snapshot(self) -> dict:
+        with self.lock:
+            return copy.deepcopy(self.logs)
+
+    # ---------- lookups ----------
+    def _find_model(self, name: str):
+        for model in self.data["models"]:
+            if model.get("name") == name:
+                return model
+        return None
+
+    def _find_prompt(self, pid: str):
+        for prompt in self.data["prompts"]:
+            if prompt.get("id") == pid:
+                return prompt
+        return None
+
+    def _find_member(self, role: str):
+        for member in self.data["members"]:
+            if member.get("role") == role:
+                return member
+        return None
+
+    def _find_node(self, nid: str):
+        for node in self.data["workflow"]:
+            if node.get("id") == nid:
+                return node
+        return None
+
+    def _validate_member_refs(self, role_prompts, model_id) -> tuple[list, str]:
+        if not isinstance(role_prompts, list):
+            raise ApiError(400, "rolePrompts 必须是提示词 ID 列表")
+        valid_prompt_ids = {p.get("id") for p in self.data["prompts"]}
+        result: list[str] = []
+        for pid in role_prompts:
+            if not isinstance(pid, str) or pid not in valid_prompt_ids:
+                raise ApiError(400, "引用了不存在的提示词")
+            if pid not in result:
+                result.append(pid)
+        if not isinstance(model_id, str) or not model_id:
+            raise ApiError(400, "请为成员选择模型")
+        if self._find_model(model_id) is None:
+            raise ApiError(400, f"引用的模型「{model_id}」不存在")
+        return result, model_id
+
+    def _validate_node(self, payload: dict, existing: dict | None = None) -> dict:
+        member_id = payload.get("memberId", existing.get("memberId") if existing else None)
+        if not isinstance(member_id, str) or self._find_member(member_id) is None:
+            raise ApiError(400, "节点引用的成员不存在")
+        if "nodePromptIds" in payload:
+            raw_prompt_ids = payload.get("nodePromptIds")
+        elif "nodePromptId" in payload:
+            legacy = payload.get("nodePromptId")
+            if legacy in (None, ""):
+                raw_prompt_ids = []
+            elif isinstance(legacy, str):
+                raw_prompt_ids = [legacy]
+            else:
+                raw_prompt_ids = legacy
+        else:
+            raw_prompt_ids = existing.get("nodePromptIds", []) if existing else []
+        if not isinstance(raw_prompt_ids, list):
+            raise ApiError(400, "nodePromptIds 必须是提示词 ID 列表")
+        node_prompt_ids: list[str] = []
+        for pid in raw_prompt_ids:
+            if not isinstance(pid, str) or self._find_prompt(pid) is None:
+                raise ApiError(400, "节点引用的提示词不存在")
+            if pid not in node_prompt_ids:
+                node_prompt_ids.append(pid)
+        node_ids = {n.get("id") for n in self.data["workflow"]}
+        self_id = existing.get("id") if existing else None
+        from_id = payload.get("from", existing.get("from") if existing else USER_INPUT)
+        if from_id != USER_INPUT:
+            if not isinstance(from_id, str) or from_id not in node_ids:
+                raise ApiError(400, "from 必须是 UserInput 或已存在的节点 ID")
+            if from_id == self_id:
+                raise ApiError(400, "节点不能引用自身")
+        to_id = payload.get("to", existing.get("to") if existing else SHOW_USER)
+        if to_id != SHOW_USER:
+            if not isinstance(to_id, str) or to_id not in node_ids:
+                raise ApiError(400, "to 必须是 ShowUser 或已存在的节点 ID")
+            if to_id == self_id:
+                raise ApiError(400, "节点不能引用自身")
+        if from_id == to_id:
+            raise ApiError(400, "from 与 to 不能相同")
+        raw_budget = payload.get("taskMaxTokens")
+        if raw_budget is None:
+            raw_budget = existing.get("taskMaxTokens", DEFAULT_TASK_MAX_TOKENS) if existing else DEFAULT_TASK_MAX_TOKENS
+        if isinstance(raw_budget, str) and raw_budget.strip().isdigit():
+            raw_budget = int(raw_budget.strip())
+        if not isinstance(raw_budget, int) or isinstance(raw_budget, bool) or raw_budget <= 0:
+            raise ApiError(400, "任务最大token预算必须是正整数")
+        return {
+            "memberId": member_id,
+            "nodePromptIds": node_prompt_ids,
+            "taskMaxTokens": raw_budget,
+            "from": from_id,
+            "to": to_id,
+        }
+
+    def _apply_node_prompt_content(self, fields: dict, payload: dict) -> dict:
+        """若提交了 nodePromptContent，则按内容入库并追加到任务提示词列表。"""
+        if "nodePromptContent" not in payload:
+            return fields
+        content = payload.get("nodePromptContent")
+        if content is not None and not isinstance(content, str):
+            raise ApiError(400, "任务提示词必须是文本")
+        for pid in self._resolve_prompt_content(content, label="任务提示词"):
+            if pid not in fields["nodePromptIds"]:
+                fields["nodePromptIds"].append(pid)
+        return fields
+
+    # ---------- models ----------
+    def add_model(self, payload: dict) -> dict:
+        name = clean_text(payload.get("name"), "模型名称")
+        key = clean_text(payload.get("key"), "API 密钥")
+        with self.lock:
+            if self._find_model(name) is not None:
+                raise ApiError(409, f"模型「{name}」已存在")
+            token = self._verify_test_token(payload.get("testToken"), name, key)
+            self.data["models"].append({"name": name, "key": key})
+            result = self._commit()
+            self._test_tokens.pop(token, None)
+            return result
+
+    def update_model(self, old_name: str, payload: dict) -> dict:
+        with self.lock:
+            model = self._find_model(old_name)
+            if model is None:
+                raise ApiError(404, "模型不存在")
+            new_name = clean_text(payload.get("name"), "模型名称") if "name" in payload else old_name
+            if "key" in payload:
+                new_key = clean_text(payload.get("key"), "API 密钥")
+            else:
+                new_key = model.get("key", "")
+            if new_name != old_name:
+                if self._find_model(new_name) is not None:
+                    raise ApiError(409, f"模型「{new_name}」已存在")
+            token = None
+            if new_name != old_name or new_key != model.get("key", ""):
+                token = self._verify_test_token(payload.get("testToken"), new_name, new_key)
+                for member in self.data["members"]:
+                    if member.get("modelId") == old_name:
+                        member["modelId"] = new_name
+            model["name"] = new_name
+            model["key"] = new_key
+            result = self._commit()
+            if token:
+                self._test_tokens.pop(token, None)
+            return result
+
+    def delete_model(self, name: str) -> dict:
+        with self.lock:
+            model = self._find_model(name)
+            if model is None:
+                raise ApiError(404, "模型不存在")
+            refs = [m.get("role") for m in self.data["members"] if m.get("modelId") == name]
+            if refs:
+                raise ApiError(409, f"模型正被成员 {'、'.join(refs)} 引用，请先调整成员配置")
+            self.data["models"] = [m for m in self.data["models"] if m is not model]
+            return self._commit()
+
+    # ---------- prompts ----------
+    def add_prompt(self, payload: dict) -> dict:
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ApiError(400, "提示词内容不能为空")
+        pid = prompt_id(content)
+        with self.lock:
+            if self._find_prompt(pid) is not None:
+                raise ApiError(409, "相同内容的提示词已存在")
+            self.data["prompts"].append({"id": pid, "content": content})
+            return self._commit()
+
+    def update_prompt(self, old_id: str, payload: dict) -> dict:
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ApiError(400, "提示词内容不能为空")
+        new_id = prompt_id(content)
+        with self.lock:
+            prompt = self._find_prompt(old_id)
+            if prompt is None:
+                raise ApiError(404, "提示词不存在")
+            if new_id == old_id:
+                return self._commit()
+            if self._find_prompt(new_id) is not None:
+                raise ApiError(409, "修改后与已有提示词内容相同")
+            prompt["id"] = new_id
+            prompt["content"] = content
+            for member in self.data["members"]:
+                refs = member.get("rolePrompts", [])
+                updated: list[str] = []
+                for pid in refs:
+                    mapped = new_id if pid == old_id else pid
+                    if mapped not in updated:
+                        updated.append(mapped)
+                member["rolePrompts"] = updated
+            for node in self.data["workflow"]:
+                refs = node.get("nodePromptIds")
+                if not isinstance(refs, list):
+                    continue
+                updated: list[str] = []
+                for pid in refs:
+                    mapped = new_id if pid == old_id else pid
+                    if mapped not in updated:
+                        updated.append(mapped)
+                node["nodePromptIds"] = updated
+            return self._commit()
+
+    def delete_prompt(self, pid: str) -> dict:
+        with self.lock:
+            prompt = self._find_prompt(pid)
+            if prompt is None:
+                raise ApiError(404, "提示词不存在")
+            refs = [m.get("role") for m in self.data["members"] if pid in m.get("rolePrompts", [])]
+            if refs:
+                raise ApiError(409, f"提示词正被成员 {'、'.join(refs)} 引用，请先解除引用")
+            node_refs = [
+                n.get("id")
+                for n in self.data["workflow"]
+                if pid in (n.get("nodePromptIds") or [])
+            ]
+            if node_refs:
+                raise ApiError(409, f"提示词正被节点 {'、'.join(node_refs)} 引用，请先解除引用")
+            self.data["prompts"] = [p for p in self.data["prompts"] if p is not prompt]
+            return self._commit()
+
+    def _resolve_prompt_content(self, content, label: str = "角色提示词") -> list[str]:
+        """按内容入库提示词（已存在则复用），返回绑定 ID 列表。"""
+        if content is None:
+            return []
+        if not isinstance(content, str):
+            raise ApiError(400, f"{label}必须是文本")
+        text = content.strip()
+        if not text:
+            return []
+        pid = prompt_id(text)
+        if self._find_prompt(pid) is None:
+            self.data["prompts"].append({"id": pid, "content": text})
+        return [pid]
+
+    # ---------- members ----------
+    def add_member(self, payload: dict) -> dict:
+        role = clean_text(payload.get("role"), "角色名称")
+        with self.lock:
+            if self._find_member(role) is not None:
+                raise ApiError(409, f"角色「{role}」已存在")
+            refs, model_id = self._validate_member_refs([], payload.get("modelId"))
+            if "promptContent" in payload:
+                if payload.get("promptContent") is not None and not isinstance(payload.get("promptContent"), str):
+                    raise ApiError(400, "角色提示词必须是文本")
+                refs = self._resolve_prompt_content(payload.get("promptContent"))
+            else:
+                refs, model_id = self._validate_member_refs(
+                    payload.get("rolePrompts", []), model_id
+                )
+            self.data["members"].append(
+                {"role": role, "rolePrompts": refs, "modelId": model_id}
+            )
+            return self._commit()
+
+    def update_member(self, old_role: str, payload: dict) -> dict:
+        with self.lock:
+            member = self._find_member(old_role)
+            if member is None:
+                raise ApiError(404, "成员不存在")
+            new_role = clean_text(payload.get("role"), "角色名称") if "role" in payload else old_role
+            if new_role != old_role and self._find_member(new_role) is not None:
+                raise ApiError(409, f"角色「{new_role}」已存在")
+            refs = payload.get("rolePrompts", member.get("rolePrompts", []))
+            model_id = payload.get("modelId", member.get("modelId"))
+            refs, model_id = self._validate_member_refs(refs, model_id)
+            if "promptContent" in payload:
+                content = payload.get("promptContent")
+                if content is not None and not isinstance(content, str):
+                    raise ApiError(400, "角色提示词必须是文本")
+                refs = self._resolve_prompt_content(content)
+            if new_role != old_role:
+                for node in self.data["workflow"]:
+                    if node.get("memberId") == old_role:
+                        node["memberId"] = new_role
+            member["role"] = new_role
+            member["rolePrompts"] = refs
+            member["modelId"] = model_id
+            return self._commit()
+
+    def delete_member(self, role: str) -> dict:
+        with self.lock:
+            member = self._find_member(role)
+            if member is None:
+                raise ApiError(404, "成员不存在")
+            node_refs = [n.get("id") for n in self.data["workflow"] if n.get("memberId") == role]
+            if node_refs:
+                raise ApiError(409, f"成员正被节点 {'、'.join(node_refs)} 引用，请先调整工作流")
+            self.data["members"] = [m for m in self.data["members"] if m is not member]
+            return self._commit()
+
+    # ---------- workflow ----------
+    def add_node(self, payload: dict) -> dict:
+        with self.lock:
+            fields = self._validate_node(payload)
+            fields = self._apply_node_prompt_content(fields, payload)
+            used = {n.get("id") for n in self.data["workflow"]}
+            n = 1
+            while f"node-{n}" in used:
+                n += 1
+            self.data["workflow"].append({"id": f"node-{n}", **fields})
+            return self._commit()
+
+    def update_node(self, nid: str, payload: dict) -> dict:
+        with self.lock:
+            node = self._find_node(nid)
+            if node is None:
+                raise ApiError(404, "节点不存在")
+            fields = self._validate_node(payload, existing=node)
+            fields = self._apply_node_prompt_content(fields, payload)
+            node.clear()
+            node.update({"id": nid, **fields})
+            return self._commit()
+
+    def delete_node(self, nid: str) -> dict:
+        with self.lock:
+            node = self._find_node(nid)
+            if node is None:
+                raise ApiError(404, "节点不存在")
+            refs = [
+                n.get("id")
+                for n in self.data["workflow"]
+                if n is not node and (n.get("from") == nid or n.get("to") == nid)
+            ]
+            if refs:
+                raise ApiError(409, f"节点正被节点 {'、'.join(refs)} 引用，请先调整工作流")
+            self.data["workflow"] = [n for n in self.data["workflow"] if n is not node]
+            if nid in self.logs:
+                self.logs.pop(nid, None)
+                self._write_logs(self.logs)
+            return self._commit()
+
+    # ---------- workflow run ----------
+    def _workflow_order(self, nodes: list[dict]):
+        """按拓扑序返回节点 ID 列表，以及每个节点的上游节点 ID 列表。"""
+        ids = [n.get("id") for n in nodes]
+        id_set = set(ids)
+        indegree = {nid: 0 for nid in ids}
+        adjacency = {nid: [] for nid in ids}
+        incoming = {nid: [] for nid in ids}
+        seen = set()
+        for node in nodes:
+            nid = node.get("id")
+            pairs = []
+            frm = node.get("from")
+            if frm in id_set:
+                pairs.append((frm, nid))
+            to = node.get("to")
+            if to in id_set:
+                pairs.append((nid, to))
+            for src, dst in pairs:
+                if (src, dst) in seen:
+                    continue
+                seen.add((src, dst))
+                adjacency[src].append(dst)
+                incoming[dst].append(src)
+                indegree[dst] += 1
+        queue = [nid for nid in ids if indegree[nid] == 0]
+        order: list[str] = []
+        while queue:
+            nid = queue.pop(0)
+            order.append(nid)
+            for nxt in adjacency[nid]:
+                indegree[nxt] -= 1
+                if indegree[nxt] == 0:
+                    queue.append(nxt)
+        if len(order) != len(ids):
+            raise ApiError(400, "工作流存在环，无法运行")
+        return order, incoming
+
+    def run_workflow(self, payload: dict) -> dict:
+        user_input = clean_text(payload.get("input"), "输入提示词")
+        with self.lock:
+            nodes = copy.deepcopy(self.data["workflow"])
+            if not nodes:
+                raise ApiError(400, "工作流中尚无节点，无法运行")
+            order, incoming = self._workflow_order(nodes)
+            node_map = {n.get("id"): n for n in nodes}
+            prompt_map = {p.get("id"): p.get("content") or "" for p in self.data["prompts"]}
+            member_map = {m.get("role"): m for m in self.data["members"]}
+            model_map = {m.get("name"): m for m in self.data["models"]}
+            plan = []
+            for nid in order:
+                node = node_map[nid]
+                role = node.get("memberId")
+                member = member_map.get(role)
+                if member is None:
+                    raise ApiError(400, f"节点 {nid} 引用的成员「{role}」不存在")
+                model_name = member.get("modelId")
+                model = model_map.get(model_name)
+                if model is None:
+                    raise ApiError(400, f"节点 {nid} 的成员「{role}」引用的模型「{model_name}」不存在")
+                api_key = model.get("key") or ""
+                if not api_key:
+                    raise ApiError(400, f"模型「{model_name}」缺少 API 密钥")
+                system_parts = []
+                for pid in member.get("rolePrompts", []):
+                    content = prompt_map.get(pid, "").strip()
+                    if content:
+                        system_parts.append(content)
+                for pid in node.get("nodePromptIds") or []:
+                    content = prompt_map.get(pid, "").strip()
+                    if content:
+                        system_parts.append(content)
+                plan.append({
+                    "id": nid,
+                    "role": role,
+                    "model": model_name,
+                    "apiKey": api_key,
+                    "maxTokens": node.get("taskMaxTokens", DEFAULT_TASK_MAX_TOKENS),
+                    "system": "\n\n".join(system_parts),
+                    "sources": [src for src in incoming.get(nid, []) if src in node_map],
+                })
+
+        outputs: dict[str, str] = {}
+        steps = []
+        for item in plan:
+            nid = item["id"]
+            upstream = [outputs[src] for src in item["sources"] if src in outputs]
+            node_input = "\n\n".join(upstream) if upstream else user_input
+            messages = []
+            if item["system"]:
+                messages.append({"role": "system", "content": item["system"]})
+            messages.append({"role": "user", "content": node_input})
+            input_prompt = f"{item['system']}\n\n{node_input}" if item["system"] else node_input
+            try:
+                result = chat_run(item["model"], item["apiKey"], messages, max_tokens=item["maxTokens"])
+            except ApiError as exc:
+                raise ApiError(exc.status, f"节点 {nid} 运行失败：{exc.message}")
+            reply = result["reply"]
+            outputs[nid] = reply
+            with self.lock:
+                if self._find_node(nid) is None:
+                    raise ApiError(409, f"节点 {nid} 已被删除，运行已中止")
+                self.logs.setdefault(nid, []).append({
+                    "inputPrompt": input_prompt,
+                    "outputPrompt": reply,
+                })
+                self._write_logs(self.logs)
+            steps.append({
+                "id": nid,
+                "memberId": item["role"],
+                "inputPrompt": input_prompt,
+                "outputPrompt": reply,
+                "latencyMs": result["latencyMs"],
+            })
+
+        leaves = [nid for nid in order if node_map[nid].get("to") == SHOW_USER]
+        if not leaves:
+            leaves = [nid for nid in order if nid in outputs]
+        final_output = "\n\n".join(outputs[nid] for nid in leaves if nid in outputs)
+        return {"ok": True, "output": final_output, "steps": steps}
+
+    # ---------- node logs ----------
+    def append_log(self, nid: str, payload: dict) -> dict:
+        input_prompt = clean_text(payload.get("inputPrompt"), "输入提示词")
+        output_prompt = clean_text(payload.get("outputPrompt"), "输出提示词")
+        with self.lock:
+            if self._find_node(nid) is None:
+                raise ApiError(404, "节点不存在")
+            self.logs.setdefault(nid, []).append({
+                "inputPrompt": input_prompt,
+                "outputPrompt": output_prompt,
+            })
+            self._write_logs(self.logs)
+            return copy.deepcopy(self.logs)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PromptAtelier/1.0"
+
+    @property
+    def store(self) -> Store:
+        return self.server.store  # type: ignore[attr-defined]
+
+    # ---------- helpers ----------
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, obj) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8")
+
+    def _read_json(self) -> dict:
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ApiError(400, "无效的请求长度")
+        if length == 0:
+            return {}
+        if length > 2 * 1024 * 1024:
+            raise ApiError(413, "请求体过大")
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ApiError(400, "请求体不是合法 JSON")
+        if not isinstance(data, dict):
+            raise ApiError(400, "请求体必须是 JSON 对象")
+        return data
+
+    def _serve_static(self, path: str) -> None:
+        rel = "index.html" if path == "/" else path.lstrip("/")
+        target = (WEB_DIR / rel).resolve()
+        if WEB_DIR.resolve() not in target.parents and target != WEB_DIR.resolve():
+            raise ApiError(404, "资源不存在")
+        if not target.is_file():
+            raise ApiError(404, "资源不存在")
+        mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if mime.startswith("text/") or mime in ("application/javascript", "application/json"):
+            mime += "; charset=utf-8"
+        self._send(200, target.read_bytes(), mime)
+
+    def _dispatch(self, method: str, path: str) -> None:
+        segs = [unquote(s) for s in path.strip("/").split("/") if s]
+        resource = segs[1] if len(segs) > 1 else ""
+        name = segs[2] if len(segs) > 2 else None
+        action = segs[3] if len(segs) > 3 else None
+        payload = self._read_json() if method in ("POST", "PUT") else {}
+
+        if resource == "models":
+            if method == "POST" and name == "test":
+                return self._send_json(200, self.store.test_model(payload))
+            if method == "POST" and name is None:
+                return self._send_json(200, self.store.add_model(payload))
+            if method == "PUT" and name is not None:
+                return self._send_json(200, self.store.update_model(name, payload))
+            if method == "DELETE" and name is not None:
+                return self._send_json(200, self.store.delete_model(name))
+        elif resource == "prompts":
+            if method == "POST" and name is None:
+                return self._send_json(200, self.store.add_prompt(payload))
+            if method == "PUT" and name is not None:
+                return self._send_json(200, self.store.update_prompt(name, payload))
+            if method == "DELETE" and name is not None:
+                return self._send_json(200, self.store.delete_prompt(name))
+        elif resource == "members":
+            if method == "POST" and name is None:
+                return self._send_json(200, self.store.add_member(payload))
+            if method == "PUT" and name is not None:
+                return self._send_json(200, self.store.update_member(name, payload))
+            if method == "DELETE" and name is not None:
+                return self._send_json(200, self.store.delete_member(name))
+        elif resource == "workflow":
+            if method == "POST" and name is None:
+                return self._send_json(200, self.store.add_node(payload))
+            if method == "POST" and name == "run" and action is None:
+                return self._send_json(200, self.store.run_workflow(payload))
+            if method == "POST" and name is not None and action == "logs":
+                return self._send_json(200, self.store.append_log(name, payload))
+            if method == "PUT" and name is not None and action is None:
+                return self._send_json(200, self.store.update_node(name, payload))
+            if method == "DELETE" and name is not None and action is None:
+                return self._send_json(200, self.store.delete_node(name))
+        raise ApiError(404, "接口不存在")
+
+    def _handle_api(self, method: str) -> None:
+        path = urlsplit(self.path).path
+        try:
+            if method == "GET":
+                if path == "/api/state":
+                    self._send_json(200, self.store.snapshot())
+                    return
+                if path == "/api/log":
+                    self._send_json(200, self.store.logs_snapshot())
+                    return
+                raise ApiError(404, "接口不存在")
+            if not path.startswith("/api/"):
+                raise ApiError(404, "接口不存在")
+            self._dispatch(method, path)
+        except ApiError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            self._send_json(500, {"error": "服务器内部错误"})
+
+    def do_GET(self):  # noqa: N802
+        path = urlsplit(self.path).path
+        if path.startswith("/api/"):
+            self._handle_api("GET")
+            return
+        try:
+            self._serve_static(path)
+        except ApiError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+
+    def do_POST(self):  # noqa: N802
+        self._handle_api("POST")
+
+    def do_PUT(self):  # noqa: N802
+        self._handle_api("PUT")
+
+    def do_DELETE(self):  # noqa: N802
+        self._handle_api("DELETE")
+
+    def log_message(self, fmt, *args):  # noqa: A003
+        return
+
+
+class AppServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, store: Store):
+        super().__init__(addr, Handler)
+        self.store = store
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="提示词工程工作台")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--data", default=str(DEFAULT_DATA_FILE))
+    parser.add_argument("--log", default=None)
+    args = parser.parse_args()
+
+    store = Store(Path(args.data), Path(args.log) if args.log else None)
+    server = AppServer((args.host, args.port), store)
+    print(f"Prompt Atelier running at http://{args.host}:{args.port}", flush=True)
+    print(f"Data file: {store.path.resolve()}", flush=True)
+    print(f"Log file: {store.log_path.resolve()}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

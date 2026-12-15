@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prompt Atelier · 提示词工程工作台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" fill="none">
+            <rect x="1" y="1" width="38" height="38" rx="2" stroke="currentColor" stroke-width="1"/>
+            <path d="M12 28L20 11L28 28M15.5 22H24.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">ATELIER</div>
+          <div class="brand-sub">Prompt Orchestration</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="主导航">
+        <div class="nav-caption">WORKSPACE</div>
+        <button type="button" class="nav-item" data-view="models">
+          <span class="nav-no">01</span>
+          <span class="nav-label">模型配置</span>
+          <span class="nav-count" id="count-models">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="members">
+          <span class="nav-no">02</span>
+          <span class="nav-label">成员管理</span>
+          <span class="nav-count" id="count-members">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="workflow">
+          <span class="nav-no">03</span>
+          <span class="nav-label">工作流编排</span>
+          <span class="nav-count" id="count-workflow">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="nav-caption">DATA SOURCE</div>
+        <div class="data-file">
+          <span class="file-mark"></span>
+          <span>data.json</span>
+        </div>
+        <div class="data-file">
+          <span class="file-mark"></span>
+          <span>log.json</span>
+        </div>
+        <div class="sync" id="server-status" data-status="ok">
+          <span class="dot"></span><span>已同步</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="title-wrap">
+          <div class="eyebrow" id="page-eyebrow">01 / MODEL CONFIG</div>
+          <h1 class="page-title" id="page-title">模型配置</h1>
+          <p class="page-desc" id="page-desc"></p>
+        </div>
+        <div class="topbar-actions" id="topbar-actions"></div>
+      </header>
+      <section class="view" id="view-root" aria-live="polite"></section>
+    </main>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

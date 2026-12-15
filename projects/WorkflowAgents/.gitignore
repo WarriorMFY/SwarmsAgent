@@ -1,0 +1,3 @@
+# 运行时数据（含 API 密钥与运行记录），仅本地保留
+data.json
+log.json

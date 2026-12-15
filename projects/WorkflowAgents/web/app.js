@@ -1,0 +1,1475 @@
+/* Prompt Atelier frontend */
+'use strict';
+
+const state = { prompts: [], models: [], members: [], workflow: [], logs: {} };
+let currentView = 'models';
+let selectedNodeId = null;
+let nodePageId = null;
+let activeModal = null;
+const revealedKeys = new Set();
+
+const USER_INPUT = 'UserInput';
+const SHOW_USER = 'ShowUser';
+
+const VIEW_META = {
+  models: {
+    eyebrow: '01 / MODEL CONFIG',
+    title: '模型配置',
+    desc: '接入模型与厂商 API 密钥，作为成员推理的底层能力。',
+  },
+  members: {
+    eyebrow: '02 / MEMBER MANAGEMENT',
+    title: '成员管理',
+    desc: '维护成员角色，为每个角色绑定提示词与模型。',
+  },
+  workflow: {
+    eyebrow: '03 / WORKFLOW',
+    title: '工作流编排',
+    desc: '以节点编排工作流：定义成员、任务提示词与上下游流向。',
+  },
+};
+
+const FIELDS = ['prompts', 'models', 'members', 'workflow'];
+
+/* ---------- helpers ---------- */
+const esc = (value) =>
+  String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+function applyState(data) {
+  FIELDS.forEach((field) => {
+    state[field] = Array.isArray(data[field]) ? data[field] : [];
+  });
+  if (selectedNodeId && !state.workflow.some((n) => n.id === selectedNodeId)) {
+    selectedNodeId = null;
+  }
+  if (nodePageId && !state.workflow.some((n) => n.id === nodePageId)) {
+    nodePageId = null;
+  }
+}
+
+function setSync(status) {
+  const el = document.getElementById('server-status');
+  if (!el) return;
+  const labels = { ok: '已同步', syncing: '同步中…', error: '连接失败' };
+  el.dataset.status = status;
+  el.innerHTML = `<span class="dot"></span><span>${labels[status] || ''}</span>`;
+}
+
+function dismissToast(el) {
+  if (!el || !el.isConnected) return;
+  el.classList.remove('show');
+  setTimeout(() => el.remove(), 300);
+}
+
+function clearErrorToasts() {
+  document.querySelectorAll('#toast-root .toast-persistent').forEach((el) => el.remove());
+}
+
+function toast(message, type = 'ok') {
+  const root = document.getElementById('toast-root');
+  if (!root) return;
+  const isError = type === 'error';
+  const el = document.createElement('div');
+  el.className = `toast${isError ? ' toast-error toast-persistent' : ''}`;
+  if (isError) {
+    el.innerHTML = `<span class="toast-mark"></span><span class="toast-text">${esc(message)}</span><button type="button" class="toast-dismiss">知道了</button>`;
+    el.querySelector('.toast-dismiss').addEventListener('click', () => dismissToast(el));
+  } else {
+    el.innerHTML = `<span class="toast-mark"></span><span class="toast-text">${esc(message)}</span>`;
+  }
+  root.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  if (!isError) {
+    setTimeout(() => dismissToast(el), 2800);
+  }
+}
+
+function maskKey(key) {
+  const value = String(key || '');
+  if (value.length <= 6) return '•'.repeat(Math.max(4, value.length));
+  return `${value.slice(0, 3)}${'•'.repeat(10)}${value.slice(-3)}`;
+}
+
+function shortId(id) {
+  return `${id.slice(0, 10)}…${id.slice(-4)}`;
+}
+
+function promptContent(id) {
+  const found = state.prompts.find((p) => p.id === id);
+  return found ? found.content : '';
+}
+
+async function refreshLogs() {
+  try {
+    const logs = await api('GET', '/api/log');
+    state.logs = logs && typeof logs === 'object' && !Array.isArray(logs) ? logs : {};
+  } catch {
+    // 初始化或刷新失败时保留已有缓存
+  }
+}
+
+async function copyText(text, okMessage) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast(okMessage || '已复制');
+  } catch {
+    toast('复制失败，请手动复制', 'error');
+  }
+}
+
+/* ---------- api ---------- */
+async function api(method, path, body) {
+  setSync('syncing');
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    setSync('error');
+    throw new Error('无法连接服务器，请确认服务已启动');
+  }
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    setSync('ok');
+    throw new Error((data && data.error) || `请求失败 (${res.status})`);
+  }
+  setSync('ok');
+  return data;
+}
+
+async function mutate(method, path, body, okMessage) {
+  try {
+    const data = await api(method, path, body);
+    applyState(data);
+    render();
+    if (okMessage) toast(okMessage);
+    return true;
+  } catch (err) {
+    toast(err.message, 'error');
+    return false;
+  }
+}
+
+/* ---------- modal ---------- */
+function closeModal() {
+  const overlay = activeModal;
+  if (!overlay) return;
+  activeModal = null;
+  overlay.remove();
+  if (overlay._dismiss) {
+    const fn = overlay._dismiss;
+    overlay._dismiss = null;
+    fn();
+  }
+}
+
+function showModal({ title, kicker = 'EDITOR', contentHTML, footerHTML = '', wide = false }) {
+  closeModal();
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `
+    <div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="modal-head">
+        <div>
+          <div class="section-label">${esc(kicker)}</div>
+          <h2 class="modal-title serif">${esc(title)}</h2>
+        </div>
+        <button type="button" class="modal-close" data-modal-close aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body">${contentHTML}</div>
+      ${footerHTML}
+    </div>`;
+  document.getElementById('modal-root').appendChild(overlay);
+  overlay.addEventListener('mousedown', (e) => {
+    if (e.target === overlay) closeModal();
+  });
+  overlay.querySelectorAll('[data-modal-close]').forEach((btn) => {
+    btn.addEventListener('click', () => closeModal());
+  });
+  activeModal = overlay;
+  const first = overlay.querySelector('input, textarea, select');
+  if (first) setTimeout(() => first.focus(), 40);
+  return overlay;
+}
+
+function confirmDialog({ title, message, confirmText = '确认删除' }) {
+  return new Promise((resolve) => {
+    const overlay = showModal({
+      kicker: 'CONFIRM',
+      title,
+      contentHTML: `<p class="confirm-text">${esc(message)}</p>`,
+      footerHTML: `
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+          <button type="button" class="btn btn-danger" id="confirm-ok">${esc(confirmText)}</button>
+        </div>`,
+    });
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+      closeModal();
+    };
+    overlay._dismiss = () => finish(false);
+    overlay.querySelectorAll('[data-modal-close]').forEach((btn) => {
+      btn.addEventListener('click', () => finish(false));
+    });
+    overlay.querySelector('#confirm-ok').addEventListener('click', () => finish(true));
+    overlay.querySelector('#confirm-ok').focus();
+  });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && activeModal) closeModal();
+});
+
+/* ---------- views ---------- */
+function viewFromHash() {
+  const view = window.location.hash.replace(/^#/, '');
+  return VIEW_META[view] ? view : 'models';
+}
+
+function switchView(view) {
+  if (!VIEW_META[view]) return;
+  if (view !== currentView) {
+    selectedNodeId = null;
+    nodePageId = null;
+  }
+  currentView = view;
+  if (window.location.hash !== `#${view}`) {
+    history.replaceState(null, '', `#${view}`);
+  }
+  render();
+}
+
+window.addEventListener('hashchange', () => {
+  const view = viewFromHash();
+  if (view !== currentView) {
+    currentView = view;
+    selectedNodeId = null;
+    nodePageId = null;
+    render();
+  }
+});
+
+function render() {
+  renderNav();
+  renderHeader();
+  renderView();
+}
+
+function renderNav() {
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === currentView);
+  });
+  const counts = {
+    'count-models': state.models.length,
+    'count-members': state.members.length,
+    'count-workflow': state.workflow.length,
+  };
+  Object.entries(counts).forEach(([id, value]) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(value);
+  });
+}
+
+function renderHeader() {
+  const meta = VIEW_META[currentView];
+  const actions = $('#topbar-actions');
+  const node = currentView === 'workflow' && nodePageId
+    ? state.workflow.find((n) => n.id === nodePageId)
+    : null;
+  if (node) {
+    $('#page-eyebrow').textContent = `03 / NODE · ${node.id.toUpperCase()}`;
+    $('#page-title').textContent = `${node.memberId} · 节点`;
+    $('#page-desc').textContent = '在此配置节点成员、流向与任务提示词，并追踪运行记录。';
+    actions.innerHTML = `<button type="button" class="btn btn-ghost" data-action="close-node-page">← 返回工作流</button>`;
+    return;
+  }
+  $('#page-eyebrow').textContent = meta.eyebrow;
+  $('#page-title').textContent = meta.title;
+  $('#page-desc').textContent = meta.desc;
+  if (currentView === 'models') {
+    actions.innerHTML = `<button type="button" class="btn btn-gold" data-action="add-model">＋ 新增模型</button>`;
+  } else if (currentView === 'members') {
+    actions.innerHTML = `<button type="button" class="btn btn-gold" data-action="add-member">＋ 新增成员</button>`;
+  } else if (currentView === 'workflow') {
+    actions.innerHTML = `
+      <button type="button" class="btn btn-gold" data-action="run-workflow">▶ 运行工作流</button>`;
+  } else {
+    actions.innerHTML = '';
+  }
+}
+
+function renderView() {
+  const root = $('#view-root');
+  root.classList.remove('view');
+  void root.offsetWidth;
+  root.classList.add('view');
+  if (currentView === 'models') {
+    root.innerHTML = modelsHTML();
+  } else if (currentView === 'members') {
+    root.innerHTML = membersHTML();
+  } else {
+    const node = nodePageId ? state.workflow.find((n) => n.id === nodePageId) : null;
+    if (node) {
+      root.innerHTML = nodePageHTML(node);
+    } else {
+      nodePageId = null;
+      root.innerHTML = workflowHTML();
+    }
+  }
+}
+
+/* ---------- models ---------- */
+function modelsHTML() {
+  if (!state.models.length) {
+    return `
+      <div class="empty">
+        <div class="empty-diamond"></div>
+        <h2 class="empty-title serif">尚未配置模型</h2>
+        <p class="empty-desc">添加模型名称与 API 密钥，供成员引用。</p>
+        <button type="button" class="btn btn-gold" data-action="add-model">＋ 新增第一个模型</button>
+      </div>`;
+  }
+  const cards = state.models.map((model) => {
+    const refs = state.members.filter((m) => m.modelId === model.name).length;
+    const revealed = revealedKeys.has(model.name);
+    return `
+      <article class="card model-card">
+        <div class="card-top">
+          <div>
+            <div class="card-kicker">MODEL</div>
+            <h3 class="card-title serif">${esc(model.name)}</h3>
+          </div>
+          <span class="ref-pill">${refs} 位成员引用</span>
+        </div>
+        <div class="key-row">
+          <span class="field-tag">API KEY</span>
+          <code class="key-value" title="${revealed ? esc(model.key) : '密钥已隐藏'}">${revealed ? esc(model.key) : esc(maskKey(model.key))}</code>
+          <button type="button" class="icon-btn" data-action="toggle-key" data-name="${esc(model.name)}">${revealed ? '隐藏' : '显示'}</button>
+        </div>
+        <div class="card-foot">
+          <span class="foot-meta">NAME · ${esc(model.name)}</span>
+          <div class="card-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-action="edit-model" data-name="${esc(model.name)}">编辑</button>
+            <button type="button" class="btn btn-ghost-danger btn-sm" data-action="delete-model" data-name="${esc(model.name)}">删除</button>
+          </div>
+        </div>
+      </article>`;
+  }).join('');
+  return `
+    <div class="section-head">
+      <div class="section-label">MODELS <span class="count">${String(state.models.length).padStart(2, '0')}</span></div>
+    </div>
+    <div class="card-grid models-grid">${cards}</div>`;
+}
+
+function openModelModal(existing) {
+  const isEdit = Boolean(existing);
+  const initialSig = isEdit ? `${existing.name}\0${existing.key}` : null;
+  const overlay = showModal({
+    kicker: isEdit ? 'EDIT MODEL' : 'NEW MODEL',
+    title: isEdit ? '编辑模型' : '新增模型',
+    wide: true,
+    contentHTML: `
+      <form id="modal-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">模型名称 NAME</span>
+          <input class="input" name="name" type="text" required maxlength="64"
+                 placeholder="例如 deepseek-flash" value="${isEdit ? esc(existing.name) : ''}">
+        </label>
+        <label class="field">
+          <span class="field-label">API 密钥 KEY</span>
+          <input class="input" name="key" type="text" required maxlength="256"
+                 placeholder="厂商提供的 API Key" value="${isEdit ? esc(existing.key) : ''}">
+        </label>
+        <div class="test-box" id="test-box" data-state="idle">
+          <div class="test-head">
+            <span class="field-label">连通测试 CONNECTIVITY</span>
+            <span class="test-status" id="test-status">未测试</span>
+          </div>
+          <div class="test-dialog">
+            <div class="test-line"><span class="test-role">USER</span><span class="test-text">请只回复两个字：通过</span></div>
+            <div class="test-line test-line-reply" id="test-reply-line" hidden><span class="test-role">MODEL</span><span class="test-text" id="test-reply"></span></div>
+          </div>
+          <button type="button" class="btn btn-ghost btn-block" id="btn-test">进行对话-回复</button>
+          <span class="field-hint" id="test-hint">${isEdit ? '修改模型名称或密钥后，需重新通过连通测试才能保存。' : '只有「进行对话-回复」测试通过后，才能添加模型配置。'}</span>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+          <button type="submit" class="btn btn-gold" id="model-submit" disabled>${isEdit ? '保存修改' : '添加模型'}</button>
+        </div>
+      </form>`,
+  });
+  const form = overlay.querySelector('#modal-form');
+  const box = overlay.querySelector('#test-box');
+  const statusEl = overlay.querySelector('#test-status');
+  const replyLine = overlay.querySelector('#test-reply-line');
+  const replyEl = overlay.querySelector('#test-reply');
+  const testBtn = overlay.querySelector('#btn-test');
+  const submitBtn = overlay.querySelector('#model-submit');
+  const hintEl = overlay.querySelector('#test-hint');
+
+  let testToken = null;
+  let testedSig = null;
+  let testing = false;
+
+  const defaultHint = isEdit
+    ? '修改模型名称或密钥后，需重新通过连通测试才能保存。'
+    : '只有「进行对话-回复」测试通过后，才能添加模型配置。';
+  const signature = () => `${form.elements.name.value.trim()}\0${form.elements.key.value.trim()}`;
+  const isDirty = () => (isEdit ? signature() !== initialSig : true);
+
+  const syncSubmit = () => {
+    if (testing) { submitBtn.disabled = true; return; }
+    if (isEdit && !isDirty()) { submitBtn.disabled = false; return; }
+    submitBtn.disabled = !testToken;
+  };
+
+  const resetTest = (statusText) => {
+    testToken = null;
+    testedSig = null;
+    replyLine.hidden = true;
+    replyEl.textContent = '';
+    box.dataset.state = 'idle';
+    statusEl.textContent = statusText || '未测试';
+    hintEl.textContent = defaultHint;
+    syncSubmit();
+  };
+
+  const onInput = () => {
+    if (testing) return;
+    if (testedSig && signature() !== testedSig) {
+      resetTest('配置已变更，需重新测试');
+    } else {
+      syncSubmit();
+    }
+  };
+  form.elements.name.addEventListener('input', onInput);
+  form.elements.key.addEventListener('input', onInput);
+
+  testBtn.addEventListener('click', async () => {
+    const name = form.elements.name.value.trim();
+    const key = form.elements.key.value.trim();
+    if (!name || !key) {
+      box.dataset.state = 'fail';
+      statusEl.textContent = '请先填写模型名称与 API 密钥';
+      toast('请先填写模型名称与 API 密钥', 'error');
+      return;
+    }
+    const sig = signature();
+    testing = true;
+    testToken = null;
+    testedSig = null;
+    replyLine.hidden = true;
+    box.dataset.state = 'testing';
+    statusEl.textContent = '测试中…';
+    hintEl.textContent = '正在向模型发送对话并等待回复…';
+    testBtn.disabled = true;
+    testBtn.textContent = '等待模型回复…';
+    submitBtn.disabled = true;
+    try {
+      const data = await api('POST', '/api/models/test', { name, key });
+      if (!overlay.isConnected) return;
+      if (signature() !== sig) {
+        testing = false;
+        testBtn.disabled = false;
+        testBtn.textContent = '进行对话-回复';
+        resetTest('配置已变更，需重新测试');
+        return;
+      }
+      testToken = data.testToken;
+      testedSig = sig;
+      box.dataset.state = 'pass';
+      statusEl.textContent = `测试通过 · ${data.latencyMs} ms`;
+      replyLine.hidden = false;
+      replyEl.textContent = data.reply;
+      hintEl.textContent = isEdit
+        ? '连通测试已通过，现在可以保存修改。'
+        : '连通测试已通过，现在可以添加模型配置。';
+    } catch (err) {
+      if (!overlay.isConnected) return;
+      if (signature() !== sig) {
+        testing = false;
+        resetTest('配置已变更，需重新测试');
+        return;
+      }
+      testedSig = sig;
+      box.dataset.state = 'fail';
+      statusEl.textContent = '测试失败';
+      replyLine.hidden = true;
+      hintEl.textContent = err.message;
+    } finally {
+      testing = false;
+      testBtn.disabled = false;
+      testBtn.textContent = '进行对话-回复';
+      syncSubmit();
+    }
+  });
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+      name: form.elements.name.value.trim(),
+      key: form.elements.key.value.trim(),
+    };
+    if (!payload.name || !payload.key) {
+      toast('模型名称与 API 密钥均不能为空', 'error');
+      return;
+    }
+    if (!isEdit || isDirty()) {
+      if (!testToken) {
+        toast('请先完成「进行对话-回复」连通测试并通过', 'error');
+        return;
+      }
+      payload.testToken = testToken;
+    }
+    submitBtn.disabled = true;
+    const ok = isEdit
+      ? await mutate('PUT', `/api/models/${encodeURIComponent(existing.name)}`, payload, '模型已更新')
+      : await mutate('POST', '/api/models', payload, '模型已添加');
+    if (ok) {
+      if (isEdit && existing.name !== payload.name) {
+        revealedKeys.delete(existing.name);
+      }
+      closeModal();
+    } else {
+      submitBtn.disabled = false;
+      syncSubmit();
+    }
+  });
+
+  syncSubmit();
+}
+
+async function handleDeleteModel(name) {
+  const refs = state.members.filter((m) => m.modelId === name).map((m) => m.role);
+  if (refs.length) {
+    toast(`模型正被成员 ${refs.join('、')} 引用，请先调整成员配置`, 'error');
+    return;
+  }
+  const ok = await confirmDialog({
+    title: '删除模型',
+    message: `确认删除模型「${name}」？该操作会立即写入 data.json，且无法撤销。`,
+  });
+  if (ok) await mutate('DELETE', `/api/models/${encodeURIComponent(name)}`, undefined, '模型已删除');
+}
+
+/* ---------- prompts & members ---------- */
+function membersHTML() {
+  return `
+    <div class="members-layout">
+      <section class="panel">
+        <div class="panel-head">
+          <div class="panel-title-wrap">
+            <div class="section-label">ROLES <span class="count">${String(state.members.length).padStart(2, '0')}</span></div>
+            <h2 class="panel-title">成员</h2>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-action="add-member">＋ 新增成员</button>
+        </div>
+        ${state.members.length ? `<div class="member-list">${state.members.map(memberCardHTML).join('')}</div>` : `
+          <div class="empty empty-sm">
+            <div class="empty-diamond"></div>
+            <h3 class="empty-title serif">尚未创建成员</h3>
+            <p class="empty-desc">为角色绑定提示词与模型。</p>
+          </div>`}
+      </section>
+    </div>`;
+}
+
+function promptItemHTML(prompt) {
+  const refs = state.members.filter((m) => (m.rolePrompts || []).includes(prompt.id)).length;
+  return `
+    <div class="prompt-item">
+      <div class="prompt-body">
+        <div class="prompt-content" title="${esc(prompt.content)}">${esc(prompt.content)}</div>
+        <div class="prompt-meta">
+          <code class="hash" title="${esc(prompt.id)}">${esc(shortId(prompt.id))}</code>
+          <button type="button" class="link-btn" data-action="copy-id" data-id="${esc(prompt.id)}">复制 ID</button>
+          <span class="ref-pill subtle">${refs} 引用</span>
+        </div>
+      </div>
+      <div class="prompt-actions">
+        <button type="button" class="icon-text" data-action="edit-prompt" data-id="${esc(prompt.id)}">编辑</button>
+        <button type="button" class="icon-text danger" data-action="delete-prompt" data-id="${esc(prompt.id)}">删除</button>
+      </div>
+    </div>`;
+}
+
+function memberCardHTML(member) {
+  const firstChar = Array.from(member.role || '?')[0] || '?';
+  return `
+    <article class="member-card">
+      <div class="member-head">
+        <div class="member-identity">
+          <div class="avatar serif">${esc(firstChar)}</div>
+          <div>
+            <h3 class="card-title serif">${esc(member.role)}</h3>
+            <div class="member-model"><span class="dot-gold"></span>${esc(member.modelId)}</div>
+          </div>
+        </div>
+        <div class="card-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-action="edit-member" data-role="${esc(member.role)}">编辑</button>
+          <button type="button" class="btn btn-ghost-danger btn-sm" data-action="delete-member" data-role="${esc(member.role)}">删除</button>
+        </div>
+      </div>
+    </article>`;
+}
+
+function openPromptModal(existing) {
+  const isEdit = Boolean(existing);
+  const overlay = showModal({
+    kicker: isEdit ? 'EDIT PROMPT' : 'NEW PROMPT',
+    title: isEdit ? '编辑提示词' : '新建提示词',
+    wide: true,
+    contentHTML: `
+      <form id="modal-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">提示词内容 CONTENT</span>
+          <textarea class="input" name="content" required rows="8"
+                    placeholder="输入系统提示词或角色设定...">${isEdit ? esc(existing.content) : ''}</textarea>
+          <span class="field-hint">修改内容会生成新 ID，并同步已引用它的成员。</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+          <button type="submit" class="btn btn-gold">${isEdit ? '保存修改' : '保存提示词'}</button>
+        </div>
+      </form>`,
+  });
+  const form = overlay.querySelector('#modal-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const content = form.elements.content.value.trim();
+    if (!content) {
+      toast('提示词内容不能为空', 'error');
+      return;
+    }
+    const submitBtn = form.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    const ok = isEdit
+      ? await mutate('PUT', `/api/prompts/${existing.id}`, { content }, '提示词已更新')
+      : await mutate('POST', '/api/prompts', { content }, '提示词已添加');
+    if (ok) closeModal();
+    else submitBtn.disabled = false;
+  });
+}
+
+async function handleDeletePrompt(id) {
+  const refs = state.members.filter((m) => (m.rolePrompts || []).includes(id)).map((m) => m.role);
+  if (refs.length) {
+    toast(`提示词正被成员 ${refs.join('、')} 引用，请先解除引用`, 'error');
+    return;
+  }
+  const ok = await confirmDialog({
+    title: '删除提示词',
+    message: `确认删除提示词「${shortId(id)}」？该操作无法撤销。`,
+  });
+  if (ok) await mutate('DELETE', `/api/prompts/${id}`, undefined, '提示词已删除');
+}
+
+function openMemberModal(existing) {
+  if (!state.models.length) {
+    toast('请先在「模型配置」中添加模型', 'error');
+    switchView('models');
+    return;
+  }
+  const isEdit = Boolean(existing);
+  const modelOptions = state.models.map((m) =>
+    `<option value="${esc(m.name)}" ${isEdit && existing.modelId === m.name ? 'selected' : ''}>${esc(m.name)}</option>`
+  ).join('');
+  const initialPrompt = isEdit
+    ? (existing.rolePrompts || []).map(promptContent).filter(Boolean).join('\n\n')
+    : '';
+
+  const overlay = showModal({
+    kicker: isEdit ? 'EDIT MEMBER' : 'NEW MEMBER',
+    title: isEdit ? '编辑成员' : '新增成员',
+    wide: true,
+    contentHTML: `
+      <form id="modal-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">角色名称 ROLE</span>
+          <input class="input" name="role" type="text" required maxlength="32"
+                 placeholder="例如 导演 / 产品经理" value="${isEdit ? esc(existing.role) : ''}">
+          <span class="field-hint">重命名将同步工作流节点引用。</span>
+        </label>
+        <label class="field">
+          <span class="field-label">绑定模型 MODEL</span>
+          <select class="input" name="modelId" required>${modelOptions}</select>
+        </label>
+        <label class="field">
+          <span class="field-label">角色提示词 PROMPT</span>
+          <textarea class="input" name="promptContent" rows="4"
+                    placeholder="输入该角色的系统提示词...">${esc(initialPrompt)}</textarea>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+          <button type="submit" class="btn btn-gold">${isEdit ? '保存修改' : '添加成员'}</button>
+        </div>
+      </form>`,
+  });
+  const form = overlay.querySelector('#modal-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const role = form.elements.role.value.trim();
+    if (!role) {
+      toast('角色名称不能为空', 'error');
+      return;
+    }
+    const promptValue = form.elements.promptContent.value.trim();
+    const payload = {
+      role,
+      modelId: form.elements.modelId.value,
+    };
+    if (!isEdit || promptValue !== initialPrompt.trim()) {
+      payload.promptContent = promptValue;
+    } else {
+      payload.rolePrompts = existing.rolePrompts || [];
+    }
+    const submitBtn = form.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    const ok = isEdit
+      ? await mutate('PUT', `/api/members/${encodeURIComponent(existing.role)}`, payload, '成员已更新')
+      : await mutate('POST', '/api/members', payload, '成员已添加');
+    if (ok) closeModal();
+    else submitBtn.disabled = false;
+  });
+}
+
+async function handleDeleteMember(role) {
+  const refs = state.workflow.filter((n) => n.memberId === role).map((n) => n.id);
+  if (refs.length) {
+    toast(`成员正被节点 ${refs.join('、')} 引用，请先调整工作流`, 'error');
+    return;
+  }
+  const ok = await confirmDialog({
+    title: '删除成员',
+    message: `确认删除成员「${role}」？该操作无法撤销。`,
+  });
+  if (ok) await mutate('DELETE', `/api/members/${encodeURIComponent(role)}`, undefined, '成员已删除');
+}
+
+/* ---------- workflow ---------- */
+function nodeRefLabel(id) {
+  if (id === USER_INPUT) return '用户输入';
+  if (id === SHOW_USER) return '展示给用户';
+  return String(id || '');
+}
+
+function workflowEdges() {
+  const nodeIds = new Set(state.workflow.map((n) => n.id));
+  const edges = [];
+  const seen = new Set();
+  const addEdge = (from, to) => {
+    if (!from || !to || from === to) return;
+    const key = `${from}\u0000${to}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push({ from, to });
+  };
+  state.workflow.forEach((node) => {
+    if (node.from === USER_INPUT) addEdge(USER_INPUT, node.id);
+    else if (nodeIds.has(node.from)) addEdge(node.from, node.id);
+    if (node.to === SHOW_USER) addEdge(node.id, SHOW_USER);
+    else if (nodeIds.has(node.to)) addEdge(node.id, node.to);
+  });
+  return edges;
+}
+
+function workflowHTML() {
+  if (!state.members.length) {
+    return `
+      <div class="empty">
+        <div class="empty-diamond"></div>
+        <h2 class="empty-title serif">等待成员就位</h2>
+        <p class="empty-desc">请先在「成员管理」中创建成员，再回到这里编排节点。</p>
+        <button type="button" class="btn btn-gold" data-action="goto-view" data-target="members">前往成员管理</button>
+      </div>`;
+  }
+
+  const edges = workflowEdges();
+  const nodeList = state.workflow.length ? state.workflow.map((node) => {
+    return `
+      <div class="conn-item node-item">
+        <div class="node-item-main">
+          <div class="node-item-top">
+            <span class="conn-id">${esc(node.id)}</span>
+            <span class="node-item-role">${esc(node.memberId)}</span>
+          </div>
+          <div class="node-item-flow">${esc(nodeRefLabel(node.from))} <span class="dash">→</span> ${esc(nodeRefLabel(node.to))}</div>
+        </div>
+        <div class="node-item-actions">
+          <button type="button" class="icon-btn" data-action="open-node-page" data-id="${esc(node.id)}">打开</button>
+          <button type="button" class="conn-remove" data-action="delete-node" data-id="${esc(node.id)}" title="删除节点">×</button>
+        </div>
+      </div>`;
+  }).join('') : `<div class="field-hint">尚无节点，点击节点列表中的「新增节点」开始编排。</div>`;
+
+  return `
+    <div class="workflow-layout">
+      <section class="panel graph-panel">
+        <div class="graph-head">
+          <div class="section-label">TOPOLOGY</div>
+          <div class="graph-meta">${state.workflow.length} NODES · ${edges.length} EDGES</div>
+        </div>
+        <div class="graph-wrap">
+          ${state.workflow.length ? buildGraphSVG() : ''}
+          ${state.workflow.length ? '' : '<div class="graph-empty-note">尚无节点 · 点击「新增节点」开始编排</div>'}
+        </div>
+        <div class="graph-legend">
+          <span class="legend-item"><span class="legend-line"></span>消息流向</span>
+          <span>单击高亮 · 双击进入节点页</span>
+        </div>
+      </section>
+      <div class="workflow-side">
+        <section class="panel side-card">
+          <div class="side-head side-head-row">
+            <div>
+              <div class="section-label">NODES <span class="count">${String(state.workflow.length).padStart(2, '0')}</span></div>
+              <h2 class="side-title serif">节点列表</h2>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" data-action="add-node">＋ 新增节点</button>
+          </div>
+          <div class="conn-list">${nodeList}</div>
+        </section>
+      </div>
+    </div>`;
+}
+
+function buildGraphSVG() {
+  const W_MIN = 640;
+  const H_MIN = 440;
+  const colGap = 230;
+  const rowGap = 136;
+  const padX = 100;
+  const padY = 88;
+  const RADIUS = { node: 44, terminal: 36 };
+  const edges = workflowEdges();
+  const edgeIds = new Set();
+  edges.forEach((edge) => { edgeIds.add(edge.from); edgeIds.add(edge.to); });
+
+  const items = state.workflow.map((node) => ({ id: node.id, kind: 'node', label: node.memberId || '?' }));
+  if (edgeIds.has(USER_INPUT)) items.unshift({ id: USER_INPUT, kind: 'terminal', label: '用户输入' });
+  if (edgeIds.has(SHOW_USER)) items.push({ id: SHOW_USER, kind: 'terminal', label: '展示给用户' });
+  const itemMap = new Map(items.map((it) => [it.id, it]));
+
+  // 层级计算（从左到右）：沿箭头逐层推进，含环时最多松弛 n-1 轮
+  const layer = new Map(items.map((it) => [it.id, 0]));
+  for (let i = 0; i < Math.max(0, items.length - 1); i += 1) {
+    let changed = false;
+    edges.forEach((edge) => {
+      if (!layer.has(edge.from) || !layer.has(edge.to)) return;
+      const next = layer.get(edge.from) + 1;
+      if (next > layer.get(edge.to)) {
+        layer.set(edge.to, next);
+        changed = true;
+      }
+    });
+    if (!changed) break;
+  }
+
+  // 按层级分列，同层节点纵向居中排列
+  const columns = [];
+  items.forEach((it) => {
+    const l = layer.get(it.id) || 0;
+    if (!columns[l]) columns[l] = [];
+    columns[l].push(it);
+  });
+  const maxLayer = Math.max(0, ...items.map((it) => layer.get(it.id) || 0));
+  const maxRows = columns.reduce((max, col) => Math.max(max, col ? col.length : 0), 1);
+  const W = Math.max(W_MIN, padX * 2 + maxLayer * colGap);
+  const H = Math.max(H_MIN, padY * 2 + (maxRows - 1) * rowGap);
+  const left = (W - maxLayer * colGap) / 2;
+
+  const positions = new Map();
+  columns.forEach((col, l) => {
+    if (!col) return;
+    const colHeight = (col.length - 1) * rowGap;
+    const top = (H - colHeight) / 2;
+    col.forEach((it, rowIndex) => {
+      positions.set(it.id, { x: left + l * colGap, y: top + rowIndex * rowGap });
+    });
+  });
+
+  const PIPE_HALF = 4;
+  const edgeDefs = [];
+  const edgeEls = edges.map((edge, index) => {
+    const a = positions.get(edge.from);
+    const b = positions.get(edge.to);
+    if (!a || !b) return '';
+    const ra = (itemMap.get(edge.from) || {}).kind === 'terminal' ? RADIUS.terminal : RADIUS.node;
+    const rb = (itemMap.get(edge.to) || {}).kind === 'terminal' ? RADIUS.terminal : RADIUS.node;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    // 直线细管道：沿线方向从节点边缘出发，法线方向做柔和圆柱渐变
+    const startX = a.x + ux * (ra + 0.5);
+    const startY = a.y + uy * (ra + 0.5);
+    const endX = b.x - ux * (rb + 0.5);
+    const endY = b.y - uy * (rb + 0.5);
+    const nx = -uy;
+    const ny = ux;
+    const midX = (startX + endX) / 2;
+    const midY = (startY + endY) / 2;
+    const gradId = `pipe-grad-${index}`;
+    edgeDefs.push(`
+        <linearGradient id="${gradId}" gradientUnits="userSpaceOnUse"
+          x1="${(midX - nx * PIPE_HALF).toFixed(1)}" y1="${(midY - ny * PIPE_HALF).toFixed(1)}"
+          x2="${(midX + nx * PIPE_HALF).toFixed(1)}" y2="${(midY + ny * PIPE_HALF).toFixed(1)}">
+          <stop offset="0" stop-color="#191712"/>
+          <stop offset="0.24" stop-color="#6e5f3e"/>
+          <stop offset="0.46" stop-color="#c6ab76"/>
+          <stop offset="0.56" stop-color="#e9d4a3"/>
+          <stop offset="0.7" stop-color="#b79c68"/>
+          <stop offset="0.88" stop-color="#514329"/>
+          <stop offset="1" stop-color="#15130f"/>
+        </linearGradient>`);
+    const hl = Boolean(selectedNodeId) && (edge.from === selectedNodeId || edge.to === selectedNodeId);
+    const d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+    return `
+      <g class="edge-group" data-from="${esc(edge.from)}" data-to="${esc(edge.to)}">
+        <path class="pipe-casing" d="${d}"/>
+        <path class="pipe-body ${hl ? 'hl' : ''}" d="${d}" stroke="url(#${gradId})"/>
+      </g>`;
+  }).join('');
+
+  const nodeEls = items.map((it) => {
+    const pos = positions.get(it.id);
+    if (!pos) return '';
+    const active = selectedNodeId === it.id;
+    const radius = RADIUS[it.kind];
+    if (it.kind === 'terminal') {
+      return `
+        <g class="node terminal ${active ? 'active' : ''}" data-action="select-node" data-id="${esc(it.id)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})">
+          <title>${esc(it.id)} · ${esc(it.label)}</title>
+          <circle class="node-circle" r="${radius}"/>
+          <text class="node-role" x="0" y="0" text-anchor="middle" dominant-baseline="central">${esc(it.label)}</text>
+        </g>`;
+    }
+    const chars = Array.from(it.label);
+    const shortLabel = chars.length > 5 ? `${chars.slice(0, 4).join('')}…` : chars.join('');
+    return `
+      <g class="node graph-node ${active ? 'active' : ''}" data-action="select-node" data-id="${esc(it.id)}" data-node-id="${esc(it.id)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})">
+        <title>${esc(it.id)} · ${esc(it.label)}（双击进入节点页面）</title>
+        <circle class="node-circle" r="${radius}"/>
+        <circle class="node-ring" r="${radius - 5}"/>
+        <text class="node-index" x="0" y="-15" text-anchor="middle">${esc(it.id)}</text>
+        <text class="node-role" x="0" y="8" text-anchor="middle" dominant-baseline="central">${esc(shortLabel)}</text>
+      </g>`;
+  }).join('');
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="工作流拓扑图">
+      <defs>
+        ${edgeDefs.join('')}
+      </defs>
+      <g>${edgeEls}</g>
+      <g>${nodeEls}</g>
+    </svg>`;
+}
+
+function applyGraphSelection() {
+  document.querySelectorAll('.graph-wrap .node').forEach((nodeEl) => {
+    nodeEl.classList.toggle('active', nodeEl.dataset.id === selectedNodeId);
+  });
+  document.querySelectorAll('.edge-group').forEach((group) => {
+    const hl = Boolean(selectedNodeId)
+      && (group.dataset.from === selectedNodeId || group.dataset.to === selectedNodeId);
+    const path = group.querySelector('.pipe-body');
+    if (path) path.classList.toggle('hl', hl);
+  });
+}
+
+function openNodePage(id) {
+  if (!state.workflow.some((n) => n.id === id)) return;
+  selectedNodeId = id;
+  nodePageId = id;
+  render();
+  refreshLogs().then(() => {
+    if (nodePageId === id) render();
+  });
+}
+
+function nodePageHTML(node) {
+  const member = state.members.find((m) => m.role === node.memberId);
+  const nodePrompts = (node.nodePromptIds || [])
+    .map((pid) => ({ id: pid, content: promptContent(pid) }))
+    .filter((p) => p.content);
+  const inbound = state.workflow.filter((n) => n.to === node.id).map((n) => n.id);
+  const outbound = state.workflow.filter((n) => n.from === node.id).map((n) => n.id);
+  const runs = Array.isArray(state.logs[node.id]) ? state.logs[node.id] : [];
+  const budget = Number.isInteger(node.taskMaxTokens) && node.taskMaxTokens > 0 ? node.taskMaxTokens : 1024;
+  const memberOptions = state.members.map((m) =>
+    `<option value="${esc(m.role)}" ${m.role === node.memberId ? 'selected' : ''}>${esc(m.role)}</option>`
+  ).join('');
+  const otherNodes = state.workflow.filter((n) => n.id !== node.id);
+  const fromOptions = [
+    `<option value="${USER_INPUT}" ${node.from === USER_INPUT ? 'selected' : ''}>用户输入</option>`,
+    ...otherNodes.map((n) => `<option value="${esc(n.id)}" ${node.from === n.id ? 'selected' : ''}>${esc(n.id)} · ${esc(n.memberId)}</option>`),
+  ].join('');
+  const toOptions = [
+    `<option value="${SHOW_USER}" ${node.to === SHOW_USER ? 'selected' : ''}>展示给用户</option>`,
+    ...otherNodes.map((n) => `<option value="${esc(n.id)}" ${node.to === n.id ? 'selected' : ''}>${esc(n.id)} · ${esc(n.memberId)}</option>`),
+  ].join('');
+  const runBody = runs.length
+    ? `<div class="run-list">${runs.map((run, index) => `
+        <article class="run-item">
+          <div class="run-head">
+            <span class="run-index">RUN ${String(index + 1).padStart(2, '0')}</span>
+          </div>
+          <div class="run-block">
+            <span class="field-label">输入提示词 INPUT</span>
+            <div class="run-text">${esc(run.inputPrompt || '')}</div>
+          </div>
+          <div class="run-block">
+            <span class="field-label">输出提示词 OUTPUT</span>
+            <div class="run-text run-output">${esc(run.outputPrompt || '')}</div>
+          </div>
+        </article>`).join('')}</div>`
+    : `<div class="empty empty-sm">
+        <div class="empty-diamond"></div>
+        <h3 class="empty-title serif">暂无运行记录</h3>
+        <p class="empty-desc">运行完成后将在此显示输入与输出提示词。</p>
+      </div>`;
+  return `
+    <div class="node-page">
+      <section class="panel node-card">
+        <div class="node-page-head">
+          <div>
+            <div class="section-label">NODE <span class="count">${esc(node.id)}</span></div>
+            <h2 class="panel-title serif">${esc(node.memberId)}</h2>
+            <div class="node-page-model">模型 ${esc(member ? member.modelId : '成员已不存在')} · 预算 ${esc(budget)} tokens</div>
+          </div>
+        </div>
+        <form id="node-config-form" class="form-stack" data-id="${esc(node.id)}" autocomplete="off">
+          <div class="node-config-row">
+            <label class="field">
+              <span class="field-label">成员 MEMBER</span>
+              <select class="input" name="memberId" required>${memberOptions}</select>
+            </label>
+            <label class="field">
+              <span class="field-label">起点 FROM</span>
+              <select class="input" name="from">${fromOptions}</select>
+            </label>
+            <label class="field">
+              <span class="field-label">终点 TO</span>
+              <select class="input" name="to">${toOptions}</select>
+            </label>
+          </div>
+          <div class="node-budget-row">
+            <label class="field node-budget-field">
+              <span class="field-label">任务最大token预算 MAX TOKENS</span>
+              <input class="input" name="taskMaxTokens" type="number" min="1" step="1" required value="${esc(budget)}">
+            </label>
+            <div class="node-config-actions">
+              <button type="submit" class="btn btn-gold btn-sm">保存节点配置</button>
+            </div>
+          </div>
+        </form>
+        <div class="node-prompt-block">
+          <span class="field-label">任务提示词 NODE PROMPTS</span>
+          ${nodePrompts.length
+            ? `<div class="node-prompt-list">${nodePrompts.map((p) => `
+                <div class="node-prompt-item">
+                  <div class="node-prompt-content">${esc(p.content)}</div>
+                  <button type="button" class="icon-btn" data-action="remove-node-prompt" data-id="${esc(node.id)}" data-prompt-id="${esc(p.id)}" title="从该节点移除">移除</button>
+                </div>`).join('')}</div>`
+            : '<div class="field-hint">暂无任务提示词</div>'}
+          <div class="node-prompt-add">
+            <label class="field">
+              <span class="field-label">添加任务提示词 ADD PROMPT</span>
+              <textarea class="input compact" id="node-prompt-input" rows="3"
+                        placeholder="输入新的任务提示词..."></textarea>
+            </label>
+            <div class="node-prompt-add-actions">
+              <button type="button" class="btn btn-gold btn-sm" data-action="add-node-prompt" data-id="${esc(node.id)}">添加</button>
+            </div>
+          </div>
+        </div>
+        <div class="node-links">
+          <div class="node-link-row">${inbound.length ? `上游节点：${inbound.map(esc).join('、')}` : '无节点指向该节点'}</div>
+          <div class="node-link-row">${outbound.length ? `下游节点：${outbound.map(esc).join('、')}` : '该节点未指向其他节点'}</div>
+        </div>
+      </section>
+      <section class="panel node-runs">
+        <div class="side-head">
+          <div class="section-label">RUNS <span class="count">${String(runs.length).padStart(2, '0')}</span></div>
+          <h2 class="side-title serif">运行记录</h2>
+        </div>
+        ${runBody}
+      </section>
+    </div>`;
+}
+
+function openNodeModal() {
+  if (!state.members.length) {
+    toast('请先在「成员管理」中创建成员', 'error');
+    switchView('members');
+    return;
+  }
+  const beforeIds = new Set(state.workflow.map((n) => n.id));
+  const memberOptions = state.members.map((m) =>
+    `<option value="${esc(m.role)}">${esc(m.role)}</option>`
+  ).join('');
+  const fromOptions = [
+    `<option value="${USER_INPUT}">用户输入</option>`,
+    ...state.workflow.map((n) => `<option value="${esc(n.id)}">${esc(n.id)} · ${esc(n.memberId)}</option>`),
+  ].join('');
+  const toOptions = [
+    `<option value="${SHOW_USER}">展示给用户</option>`,
+    ...state.workflow.map((n) => `<option value="${esc(n.id)}">${esc(n.id)} · ${esc(n.memberId)}</option>`),
+  ].join('');
+
+  const overlay = showModal({
+    kicker: 'NEW NODE',
+    title: '新增节点',
+    wide: true,
+    contentHTML: `
+      <form id="modal-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">成员 MEMBER</span>
+          <select class="input" name="memberId" required>${memberOptions}</select>
+        </label>
+        <div class="conn-form-row">
+          <label class="field">
+            <span class="field-label">起点 FROM</span>
+            <select class="input" name="from">${fromOptions}</select>
+          </label>
+          <div class="conn-arrow">→</div>
+          <label class="field">
+            <span class="field-label">终点 TO</span>
+            <select class="input" name="to">${toOptions}</select>
+          </label>
+        </div>
+        <label class="field">
+          <span class="field-label">任务最大token预算 MAX TOKENS</span>
+          <input class="input" name="taskMaxTokens" type="number" min="1" step="1" required value="1024">
+        </label>
+        <label class="field">
+          <span class="field-label">添加任务提示词 ADD PROMPT</span>
+          <textarea class="input compact" name="nodePromptContent" rows="3"
+                    placeholder="可选：输入任务提示词..."></textarea>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+          <button type="submit" class="btn btn-gold">添加节点</button>
+        </div>
+      </form>`,
+  });
+  const form = overlay.querySelector('#modal-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const budgetRaw = form.elements.taskMaxTokens.value.trim();
+    const budget = Number(budgetRaw);
+    if (!budgetRaw || !Number.isInteger(budget) || budget <= 0) {
+      toast('任务最大token预算必须是正整数', 'error');
+      return;
+    }
+    const payload = {
+      memberId: form.elements.memberId.value,
+      from: form.elements.from.value,
+      to: form.elements.to.value,
+      taskMaxTokens: budget,
+      nodePromptContent: form.elements.nodePromptContent.value,
+    };
+    const submitBtn = form.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    const ok = await mutate('POST', '/api/workflow', payload, '节点已添加');
+    if (ok) {
+      closeModal();
+      const fresh = state.workflow.find((n) => !beforeIds.has(n.id));
+      if (fresh) openNodePage(fresh.id);
+    } else {
+      submitBtn.disabled = false;
+    }
+  });
+}
+
+async function handleDeleteNode(id) {
+  const node = state.workflow.find((n) => n.id === id);
+  if (!node) return;
+  const refs = state.workflow
+    .filter((n) => n.id !== id && (n.from === id || n.to === id))
+    .map((n) => n.id);
+  if (refs.length) {
+    toast(`节点正被节点 ${refs.join('、')} 引用，请先调整工作流`, 'error');
+    return;
+  }
+  const ok = await confirmDialog({
+    title: '删除节点',
+    message: `确认删除节点「${node.id} · ${node.memberId}」？`,
+  });
+  if (ok) await mutate('DELETE', `/api/workflow/${encodeURIComponent(id)}`, undefined, '节点已删除');
+}
+
+function openRunModal() {
+  clearErrorToasts();
+  if (!state.workflow.length) {
+    toast('工作流中尚无节点，请先添加节点', 'error');
+    return;
+  }
+  const overlay = showModal({
+    kicker: 'RUN WORKFLOW',
+    title: '运行工作流',
+    wide: true,
+    contentHTML: `
+      <form id="modal-form" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">输入提示词 USER INPUT</span>
+          <textarea class="input" name="input" required rows="5"
+                    placeholder="输入交给工作流的任务或问题..."></textarea>
+          <span class="field-hint">依次执行 ${state.workflow.length} 个节点</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+          <button type="submit" class="btn btn-gold" id="run-submit">开始运行</button>
+        </div>
+      </form>`,
+  });
+  const form = overlay.querySelector('#modal-form');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = form.elements.input.value.trim();
+    if (!input) {
+      toast('输入提示词不能为空', 'error');
+      return;
+    }
+    const submitBtn = overlay.querySelector('#run-submit');
+    const cancelBtn = overlay.querySelector('.modal-actions [data-modal-close]');
+    submitBtn.disabled = true;
+    submitBtn.textContent = '运行中…';
+    cancelBtn.disabled = true;
+    clearErrorToasts();
+    try {
+      const result = await api('POST', '/api/workflow/run', { input });
+      await refreshLogs();
+      render();
+      showRunResult(result);
+    } catch (err) {
+      if (!overlay.isConnected) return;
+      submitBtn.disabled = false;
+      submitBtn.textContent = '开始运行';
+      cancelBtn.disabled = false;
+      toast(err.message, 'error');
+    }
+  });
+}
+
+function showRunResult(result) {
+  const steps = Array.isArray(result.steps) ? result.steps : [];
+  const stepHTML = steps.length
+    ? `<div class="run-list">${steps.map((step) => `
+        <article class="run-item">
+          <div class="run-head">
+            <span class="run-index">${esc(step.id)} · ${esc(step.memberId || '')}</span>
+            <span class="run-index">${Number(step.latencyMs || 0)} ms</span>
+          </div>
+          <div class="run-block">
+            <span class="field-label">输出提示词 OUTPUT</span>
+            <div class="run-text run-output">${esc(step.outputPrompt || '')}</div>
+          </div>
+        </article>`).join('')}</div>`
+    : '<div class="field-hint">该工作流未产生节点输出。</div>';
+  showModal({
+    kicker: 'RUN COMPLETE',
+    title: '运行完成',
+    wide: true,
+    contentHTML: `
+      <div class="form-stack">
+        <div class="run-block">
+          <span class="field-label">最终输出 SHOW USER</span>
+          <div class="run-text run-output">${esc(result.output || '')}</div>
+        </div>
+        <div class="run-block">
+          <span class="field-label">执行步骤 STEPS · ${String(steps.length).padStart(2, '0')}</span>
+          ${stepHTML}
+        </div>
+      </div>`,
+    footerHTML: `
+      <div class="modal-actions">
+        <button type="button" class="btn btn-gold" data-modal-close>完成</button>
+      </div>`,
+  });
+}
+
+/* ---------- node page inline config ---------- */
+document.addEventListener('submit', async (e) => {
+  const form = e.target;
+  if (!form || form.id !== 'node-config-form') return;
+  e.preventDefault();
+  const budgetRaw = form.elements.taskMaxTokens.value.trim();
+  const budget = Number(budgetRaw);
+  if (!budgetRaw || !Number.isInteger(budget) || budget <= 0) {
+    toast('任务最大token预算必须是正整数', 'error');
+    return;
+  }
+  const id = form.dataset.id;
+  const payload = {
+    memberId: form.elements.memberId.value,
+    from: form.elements.from.value,
+    to: form.elements.to.value,
+    taskMaxTokens: budget,
+  };
+  const submitBtn = form.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
+  const ok = await mutate('PUT', `/api/workflow/${encodeURIComponent(id)}`, payload, '节点配置已保存');
+  if (!ok && submitBtn && submitBtn.isConnected) submitBtn.disabled = false;
+});
+
+/* ---------- global click delegation ---------- */
+document.addEventListener('click', async (e) => {
+  const navBtn = e.target.closest('[data-view]');
+  if (navBtn) {
+    switchView(navBtn.dataset.view);
+    return;
+  }
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+
+  switch (action) {
+    case 'add-model':
+      openModelModal(null);
+      break;
+    case 'edit-model': {
+      const model = state.models.find((m) => m.name === el.dataset.name);
+      if (model) openModelModal(model);
+      break;
+    }
+    case 'delete-model':
+      await handleDeleteModel(el.dataset.name);
+      break;
+    case 'toggle-key': {
+      const name = el.dataset.name;
+      if (revealedKeys.has(name)) revealedKeys.delete(name);
+      else revealedKeys.add(name);
+      renderView();
+      break;
+    }
+    case 'add-prompt':
+      openPromptModal(null);
+      break;
+    case 'edit-prompt': {
+      const prompt = state.prompts.find((p) => p.id === el.dataset.id);
+      if (prompt) openPromptModal(prompt);
+      break;
+    }
+    case 'delete-prompt':
+      await handleDeletePrompt(el.dataset.id);
+      break;
+    case 'copy-id':
+      await copyText(el.dataset.id, '提示词 ID 已复制');
+      break;
+    case 'add-member':
+      openMemberModal(null);
+      break;
+    case 'edit-member': {
+      const member = state.members.find((m) => m.role === el.dataset.role);
+      if (member) openMemberModal(member);
+      break;
+    }
+    case 'delete-member':
+      await handleDeleteMember(el.dataset.role);
+      break;
+    case 'goto-view':
+      switchView(el.dataset.target);
+      break;
+    case 'select-node': {
+      const id = el.dataset.id;
+      selectedNodeId = selectedNodeId === id ? null : id;
+      applyGraphSelection();
+      break;
+    }
+    case 'add-node':
+      openNodeModal();
+      break;
+    case 'open-node-page':
+      openNodePage(el.dataset.id);
+      break;
+    case 'add-node-prompt': {
+      const id = el.dataset.id;
+      const input = document.getElementById('node-prompt-input');
+      const content = input ? input.value.trim() : '';
+      if (!content) {
+        toast('请输入任务提示词内容', 'error');
+        break;
+      }
+      el.disabled = true;
+      const ok = await mutate('PUT', `/api/workflow/${encodeURIComponent(id)}`, { nodePromptContent: content }, '任务提示词已添加');
+      if (!ok && el.isConnected) el.disabled = false;
+      break;
+    }
+    case 'remove-node-prompt': {
+      const id = el.dataset.id;
+      const pid = el.dataset.promptId;
+      const node = state.workflow.find((n) => n.id === id);
+      if (!node) break;
+      const remaining = (node.nodePromptIds || []).filter((x) => x !== pid);
+      el.disabled = true;
+      const ok = await mutate('PUT', `/api/workflow/${encodeURIComponent(id)}`, { nodePromptIds: remaining }, '已移除任务提示词');
+      if (!ok && el.isConnected) el.disabled = false;
+      break;
+    }
+    case 'delete-node':
+      await handleDeleteNode(el.dataset.id);
+      break;
+    case 'close-node-page':
+      nodePageId = null;
+      render();
+      break;
+    case 'run-workflow':
+      openRunModal();
+      break;
+    default:
+      break;
+  }
+});
+
+document.addEventListener('dblclick', (e) => {
+  const nodeEl = e.target.closest('.graph-node[data-node-id]');
+  if (!nodeEl) return;
+  openNodePage(nodeEl.dataset.nodeId);
+});
+
+/* ---------- boot ---------- */
+async function init() {
+  currentView = viewFromHash();
+  try {
+    const data = await api('GET', '/api/state');
+    applyState(data);
+    await refreshLogs();
+    render();
+  } catch (err) {
+    toast(err.message, 'error');
+    render();
+  }
+}
+
+init();

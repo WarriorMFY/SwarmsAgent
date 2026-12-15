@@ -1,0 +1,37 @@
+{
+  "prompts": [
+    {
+      "id": "cd2eb0837c9b4c962c22d2ff8b5441b7b45805887f051d39bf133b583baf6860",
+      "content": "xxx"
+    }
+  ],
+  "models": [
+    {
+      "name": "deepseek-flash",
+      "key": "your-api-key"
+    }
+  ],
+  "members": [
+    {
+      "role": "导演",
+      "rolePrompts": [
+        "cd2eb0837c9b4c962c22d2ff8b5441b7b45805887f051d39bf133b583baf6860"
+      ],
+      "modelId": "deepseek-flash"
+    },
+    {
+      "role": "产品经理",
+      "rolePrompts": [
+        "cd2eb0837c9b4c962c22d2ff8b5441b7b45805887f051d39bf133b583baf6860"
+      ],
+      "modelId": "deepseek-flash"
+    }
+  ],
+  "workflow": [
+    {
+      "id": "conn-1",
+      "from": "导演",
+      "to": "产品经理"
+    }
+  ]
+}
