@@ -748,7 +748,7 @@ class Store:
             raise ApiError(400, "工作流存在环，无法运行")
         return order, incoming
 
-    def run_workflow(self, payload: dict) -> dict:
+    def run_workflow(self, payload: dict, on_event=None) -> dict:
         user_input = clean_text(payload.get("input"), "输入提示词")
         with self.lock:
             nodes = copy.deepcopy(self.data["workflow"])
@@ -794,7 +794,10 @@ class Store:
 
         outputs: dict[str, str] = {}
         steps = []
-        for item in plan:
+        total = len(plan)
+        if on_event:
+            on_event({"type": "start", "order": [item["id"] for item in plan], "total": total})
+        for index, item in enumerate(plan, start=1):
             nid = item["id"]
             upstream = [outputs[src] for src in item["sources"] if src in outputs]
             node_input = "\n\n".join(upstream) if upstream else user_input
@@ -803,9 +806,19 @@ class Store:
                 messages.append({"role": "system", "content": item["system"]})
             messages.append({"role": "user", "content": node_input})
             input_prompt = f"{item['system']}\n\n{node_input}" if item["system"] else node_input
+            if on_event:
+                on_event({
+                    "type": "node_start", "id": nid, "memberId": item["role"],
+                    "index": index, "total": total,
+                })
             try:
                 result = chat_run(item["model"], item["apiKey"], messages, max_tokens=item["maxTokens"])
             except ApiError as exc:
+                if on_event:
+                    on_event({
+                        "type": "node_error", "id": nid, "memberId": item["role"],
+                        "index": index, "total": total, "error": exc.message,
+                    })
                 raise ApiError(exc.status, f"节点 {nid} 运行失败：{exc.message}")
             reply = result["reply"]
             outputs[nid] = reply
@@ -817,13 +830,20 @@ class Store:
                     "outputPrompt": reply,
                 })
                 self._write_logs(self.logs)
-            steps.append({
+            step = {
                 "id": nid,
                 "memberId": item["role"],
                 "inputPrompt": input_prompt,
                 "outputPrompt": reply,
                 "latencyMs": result["latencyMs"],
-            })
+            }
+            steps.append(step)
+            if on_event:
+                on_event({
+                    "type": "node_done", "id": nid, "memberId": item["role"],
+                    "index": index, "total": total,
+                    "outputPrompt": reply, "latencyMs": result["latencyMs"],
+                })
 
         leaves = [nid for nid in order if node_map[nid].get("to") == SHOW_USER]
         if not leaves:
@@ -897,6 +917,39 @@ class Handler(BaseHTTPRequestHandler):
             mime += "; charset=utf-8"
         self._send(200, target.read_bytes(), mime)
 
+    def _stream_workflow_run(self, payload: dict) -> None:
+        started = False
+
+        def write_event(event: dict) -> None:
+            nonlocal started
+            if not started:
+                started = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+            self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            result = self.store.run_workflow(payload, on_event=write_event)
+        except ApiError as exc:
+            if not started:
+                self._send_json(exc.status, {"error": exc.message})
+            else:
+                write_event({"type": "error", "error": exc.message})
+            return
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            if not started:
+                self._send_json(500, {"error": "服务器内部错误"})
+            else:
+                write_event({"type": "error", "error": "服务器内部错误"})
+            return
+        write_event({"type": "done", **result})
+
     def _dispatch(self, method: str, path: str) -> None:
         segs = [unquote(s) for s in path.strip("/").split("/") if s]
         resource = segs[1] if len(segs) > 1 else ""
@@ -932,6 +985,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, self.store.add_node(payload))
             if method == "POST" and name == "run" and action is None:
                 return self._send_json(200, self.store.run_workflow(payload))
+            if method == "POST" and name == "run" and action == "stream":
+                return self._stream_workflow_run(payload)
             if method == "POST" and name is not None and action == "logs":
                 return self._send_json(200, self.store.append_log(name, payload))
             if method == "PUT" and name is not None and action is None:

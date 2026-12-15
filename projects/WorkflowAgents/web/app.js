@@ -7,6 +7,15 @@ let selectedNodeId = null;
 let nodePageId = null;
 let activeModal = null;
 const revealedKeys = new Set();
+const run = {
+  state: 'idle', // idle | awaiting_input | running | done | error
+  activeNodeId: null,
+  nodeStatus: {},
+  order: [],
+  doneCount: 0,
+  total: 0,
+  result: null,
+};
 
 const USER_INPUT = 'UserInput';
 const SHOW_USER = 'ShowUser';
@@ -49,6 +58,9 @@ function applyState(data) {
   if (nodePageId && !state.workflow.some((n) => n.id === nodePageId)) {
     nodePageId = null;
   }
+  Object.keys(run.nodeStatus).forEach((id) => {
+    if (!state.workflow.some((n) => n.id === id)) delete run.nodeStatus[id];
+  });
 }
 
 function setSync(status) {
@@ -317,9 +329,6 @@ function renderHeader() {
     actions.innerHTML = `<button type="button" class="btn btn-gold" data-action="add-model">＋ 新增模型</button>`;
   } else if (currentView === 'members') {
     actions.innerHTML = `<button type="button" class="btn btn-gold" data-action="add-member">＋ 新增成员</button>`;
-  } else if (currentView === 'workflow') {
-    actions.innerHTML = `
-      <button type="button" class="btn btn-gold" data-action="run-workflow">▶ 运行工作流</button>`;
   } else {
     actions.innerHTML = '';
   }
@@ -781,6 +790,33 @@ function nodeRefLabel(id) {
   return String(id || '');
 }
 
+function runHUDHTML() {
+  if (run.state === 'idle') return '';
+  let status = '';
+  let pct = 0;
+  if (run.state === 'awaiting_input') {
+    status = '待输入 · 等待用户输入';
+  } else if (run.state === 'running') {
+    const current = state.workflow.find((n) => n.id === run.activeNodeId);
+    status = current ? `运行中 · ${current.id} ${current.memberId}` : '运行中…';
+    pct = run.total ? Math.round((run.doneCount / run.total) * 100) : 0;
+  } else if (run.state === 'done') {
+    status = '运行完毕';
+    pct = 100;
+  } else if (run.state === 'error') {
+    status = '运行失败';
+    pct = run.total ? Math.round((run.doneCount / run.total) * 100) : 0;
+  }
+  return `
+    <div class="graph-hud" data-state="${run.state}">
+      <div class="graph-hud-top">
+        <span class="graph-hud-status">${esc(status)}</span>
+        <span class="graph-hud-pct">${pct}%</span>
+      </div>
+      <div class="graph-hud-bar"><span style="width:${pct}%"></span></div>
+    </div>`;
+}
+
 function workflowEdges() {
   const nodeIds = new Set(state.workflow.map((n) => n.id));
   const edges = [];
@@ -837,9 +873,13 @@ function workflowHTML() {
           <div class="section-label">TOPOLOGY</div>
           <div class="graph-meta">${state.workflow.length} NODES · ${edges.length} EDGES</div>
         </div>
-        <div class="graph-wrap">
-          ${state.workflow.length ? buildGraphSVG() : ''}
-          ${state.workflow.length ? '' : '<div class="graph-empty-note">尚无节点 · 点击「新增节点」开始编排</div>'}
+        <div class="graph-wrap" data-run-state="${run.state}">
+          ${state.workflow.length ? `
+            <button type="button" class="btn btn-gold graph-run-btn" data-action="run-workflow"
+                    ${run.state === 'running' ? 'disabled' : ''}>${run.state === 'running' ? '运行中…' : '▶ 运行工作流'}</button>
+            ${runHUDHTML()}
+            ${buildGraphSVG()}
+          ` : '<div class="graph-empty-note">尚无节点 · 点击「新增节点」开始编排</div>'}
         </div>
         <div class="graph-legend">
           <span class="legend-item"><span class="legend-line"></span>消息流向</span>
@@ -917,6 +957,40 @@ function buildGraphSVG() {
   });
 
   const PIPE_HALF = 4;
+  const completedNodes = new Set();
+  if (run.state === 'running' || run.state === 'error' || run.state === 'done') {
+    completedNodes.add(USER_INPUT);
+  }
+  Object.entries(run.nodeStatus).forEach(([nid, st]) => {
+    if (st === 'done') completedNodes.add(nid);
+  });
+  if (run.state === 'done') completedNodes.add(SHOW_USER);
+  const edgeStateOf = (edge) => {
+    if (run.state === 'done') return 'done';
+    if (run.state === 'running') {
+      if (run.activeNodeId && edge.to === run.activeNodeId
+        && (edge.from === USER_INPUT || completedNodes.has(edge.from))) return 'flow';
+      if (completedNodes.has(edge.from) && completedNodes.has(edge.to)) return 'done';
+      return 'idle';
+    }
+    if (run.state === 'error') {
+      if (completedNodes.has(edge.from) && completedNodes.has(edge.to)) return 'done';
+      return 'idle';
+    }
+    return 'idle';
+  };
+  const bubbleSVG = (radius, text, kind) => {
+    const textWidth = Array.from(text).reduce((w, ch) => w + (/[\x00-\xff]/.test(ch) ? 6.4 : 10.8), 0);
+    const width = Math.max(56, textWidth + 20);
+    const height = 22;
+    const x = -width / 2;
+    const y = -radius - 14 - height;
+    return `
+      <g class="node-bubble bubble-${kind}">
+        <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${width.toFixed(1)}" height="${height}" rx="11"/>
+        <text x="0" y="${(y + height / 2 + 0.5).toFixed(1)}" text-anchor="middle" dominant-baseline="central">${esc(text)}</text>
+      </g>`;
+  };
   const edgeDefs = [];
   const edgeEls = edges.map((edge, index) => {
     const a = positions.get(edge.from);
@@ -952,9 +1026,10 @@ function buildGraphSVG() {
           <stop offset="1" stop-color="#15130f"/>
         </linearGradient>`);
     const hl = Boolean(selectedNodeId) && (edge.from === selectedNodeId || edge.to === selectedNodeId);
+    const edgeState = edgeStateOf(edge);
     const d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${endX.toFixed(1)} ${endY.toFixed(1)}`;
     return `
-      <g class="edge-group" data-from="${esc(edge.from)}" data-to="${esc(edge.to)}">
+      <g class="edge-group state-${edgeState}" data-from="${esc(edge.from)}" data-to="${esc(edge.to)}">
         <path class="pipe-casing" d="${d}"/>
         <path class="pipe-body ${hl ? 'hl' : ''}" d="${d}" stroke="url(#${gradId})"/>
       </g>`;
@@ -965,23 +1040,54 @@ function buildGraphSVG() {
     if (!pos) return '';
     const active = selectedNodeId === it.id;
     const radius = RADIUS[it.kind];
+    let nodeState = '';
+    let bubble = '';
+    let titleText = `${it.id} · ${it.label}`;
+    if (it.kind === 'terminal' && it.id === USER_INPUT) {
+      if (run.state === 'awaiting_input') {
+        nodeState = 'state-waiting';
+        bubble = bubbleSVG(radius, '待输入 · 阻塞中', 'waiting');
+        titleText = '点击输入';
+      }
+    } else if (it.kind === 'terminal' && it.id === SHOW_USER) {
+      if (run.state === 'done') {
+        nodeState = 'state-ready';
+        bubble = bubbleSVG(radius, '待接收 · 运行完毕', 'ready');
+        titleText = '点击查看结果';
+      }
+    } else {
+      const st = run.nodeStatus[it.id];
+      if (st === 'running') {
+        nodeState = 'state-running';
+        bubble = bubbleSVG(radius, '运行中', 'running');
+      } else if (st === 'error') {
+        nodeState = 'state-error';
+        bubble = bubbleSVG(radius, '运行失败', 'error');
+      } else if (st === 'done') {
+        nodeState = 'state-done';
+        if (run.state !== 'done') bubble = bubbleSVG(radius, '已完成', 'done');
+      }
+    }
+    const stateClass = nodeState ? ` ${nodeState}` : '';
     if (it.kind === 'terminal') {
       return `
-        <g class="node terminal ${active ? 'active' : ''}" data-action="select-node" data-id="${esc(it.id)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})">
-          <title>${esc(it.id)} · ${esc(it.label)}</title>
+        <g class="node terminal ${active ? 'active' : ''}${stateClass}" data-action="select-node" data-id="${esc(it.id)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})">
+          <title>${esc(titleText)}</title>
           <circle class="node-circle" r="${radius}"/>
           <text class="node-role" x="0" y="0" text-anchor="middle" dominant-baseline="central">${esc(it.label)}</text>
+          ${bubble}
         </g>`;
     }
     const chars = Array.from(it.label);
     const shortLabel = chars.length > 5 ? `${chars.slice(0, 4).join('')}…` : chars.join('');
     return `
-      <g class="node graph-node ${active ? 'active' : ''}" data-action="select-node" data-id="${esc(it.id)}" data-node-id="${esc(it.id)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})">
+      <g class="node graph-node ${active ? 'active' : ''}${stateClass}" data-action="select-node" data-id="${esc(it.id)}" data-node-id="${esc(it.id)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})">
         <title>${esc(it.id)} · ${esc(it.label)}（双击进入节点页面）</title>
         <circle class="node-circle" r="${radius}"/>
         <circle class="node-ring" r="${radius - 5}"/>
         <text class="node-index" x="0" y="-15" text-anchor="middle">${esc(it.id)}</text>
         <text class="node-role" x="0" y="8" text-anchor="middle" dominant-baseline="central">${esc(shortLabel)}</text>
+        ${bubble}
       </g>`;
   }).join('');
 
@@ -1229,15 +1335,37 @@ async function handleDeleteNode(id) {
   if (ok) await mutate('DELETE', `/api/workflow/${encodeURIComponent(id)}`, undefined, '节点已删除');
 }
 
-function openRunModal() {
+function resetRunState() {
+  run.state = 'idle';
+  run.activeNodeId = null;
+  run.nodeStatus = {};
+  run.order = [];
+  run.doneCount = 0;
+  run.total = 0;
+  run.result = null;
+}
+
+function startRunFlow() {
   clearErrorToasts();
   if (!state.workflow.length) {
     toast('工作流中尚无节点，请先添加节点', 'error');
     return;
   }
+  if (run.state === 'running') return;
+  resetRunState();
+  run.state = 'awaiting_input';
+  selectedNodeId = USER_INPUT;
+  render();
+  if (!workflowEdges().some((edge) => edge.from === USER_INPUT)) {
+    openUserInputModal();
+  }
+}
+
+function openUserInputModal() {
+  clearErrorToasts();
   const overlay = showModal({
-    kicker: 'RUN WORKFLOW',
-    title: '运行工作流',
+    kicker: 'USER INPUT',
+    title: '用户输入',
     wide: true,
     contentHTML: `
       <form id="modal-form" class="form-stack" autocomplete="off">
@@ -1249,37 +1377,148 @@ function openRunModal() {
         </label>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
-          <button type="submit" class="btn btn-gold" id="run-submit">开始运行</button>
+          <button type="submit" class="btn btn-gold" id="run-submit">发送</button>
         </div>
       </form>`,
   });
   const form = overlay.querySelector('#modal-form');
-  form.addEventListener('submit', async (e) => {
+  form.addEventListener('submit', (e) => {
     e.preventDefault();
     const input = form.elements.input.value.trim();
     if (!input) {
       toast('输入提示词不能为空', 'error');
       return;
     }
-    const submitBtn = overlay.querySelector('#run-submit');
-    const cancelBtn = overlay.querySelector('.modal-actions [data-modal-close]');
-    submitBtn.disabled = true;
-    submitBtn.textContent = '运行中…';
-    cancelBtn.disabled = true;
-    clearErrorToasts();
-    try {
-      const result = await api('POST', '/api/workflow/run', { input });
-      await refreshLogs();
-      render();
-      showRunResult(result);
-    } catch (err) {
-      if (!overlay.isConnected) return;
-      submitBtn.disabled = false;
-      submitBtn.textContent = '开始运行';
-      cancelBtn.disabled = false;
-      toast(err.message, 'error');
-    }
+    closeModal();
+    runWorkflowStream(input);
   });
+}
+
+function handleRunEvent(event) {
+  if (!event || typeof event !== 'object') return;
+  switch (event.type) {
+    case 'start':
+      run.order = Array.isArray(event.order) ? event.order : [];
+      run.total = Number(event.total) || run.order.length || state.workflow.length;
+      render();
+      break;
+    case 'node_start':
+      run.activeNodeId = event.id;
+      run.nodeStatus[event.id] = 'running';
+      if (event.total) run.total = Number(event.total);
+      render();
+      break;
+    case 'node_done':
+      run.nodeStatus[event.id] = 'done';
+      if (event.index) run.doneCount = Number(event.index);
+      if (event.total) run.total = Number(event.total);
+      run.activeNodeId = null;
+      render();
+      break;
+    case 'node_error':
+      run.nodeStatus[event.id] = 'error';
+      run.activeNodeId = null;
+      render();
+      break;
+    case 'error':
+      run.state = 'error';
+      run.activeNodeId = null;
+      render();
+      toast(event.error || '工作流运行失败', 'error');
+      break;
+    case 'done':
+      run.state = 'done';
+      run.activeNodeId = null;
+      run.result = {
+        ok: true,
+        output: event.output || '',
+        steps: Array.isArray(event.steps) ? event.steps : [],
+      };
+      run.total = run.result.steps.length || run.total;
+      run.doneCount = run.total;
+      render();
+      refreshLogs();
+      break;
+    default:
+      break;
+  }
+}
+
+async function runWorkflowStream(input) {
+  run.state = 'running';
+  run.activeNodeId = null;
+  run.nodeStatus = {};
+  run.order = [];
+  run.doneCount = 0;
+  run.total = state.workflow.length;
+  run.result = null;
+  render();
+  setSync('syncing');
+  let res;
+  try {
+    res = await fetch('/api/workflow/run/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ input }),
+    });
+  } catch {
+    setSync('error');
+    run.state = 'error';
+    render();
+    toast('无法连接服务器，请确认服务已启动', 'error');
+    return;
+  }
+  if (!res.ok) {
+    let message = `请求失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data && data.error) message = data.error;
+    } catch {
+      // 保留默认错误提示
+    }
+    setSync('ok');
+    run.state = 'error';
+    run.activeNodeId = null;
+    render();
+    toast(message, 'error');
+    return;
+  }
+  try {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    const consume = (line) => {
+      const text = line.trim();
+      if (!text) return;
+      let event;
+      try {
+        event = JSON.parse(text);
+      } catch {
+        return;
+      }
+      handleRunEvent(event);
+    };
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx = buffer.indexOf('\n');
+      while (idx >= 0) {
+        consume(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+        idx = buffer.indexOf('\n');
+      }
+    }
+    buffer += decoder.decode();
+    consume(buffer);
+    setSync('ok');
+  } catch (err) {
+    setSync('ok');
+    run.state = 'error';
+    run.activeNodeId = null;
+    render();
+    toast(err.message || '工作流运行中断', 'error');
+  }
 }
 
 function showRunResult(result) {
@@ -1403,6 +1642,18 @@ document.addEventListener('click', async (e) => {
       break;
     case 'select-node': {
       const id = el.dataset.id;
+      if (id === USER_INPUT && run.state === 'awaiting_input') {
+        selectedNodeId = USER_INPUT;
+        applyGraphSelection();
+        openUserInputModal();
+        break;
+      }
+      if (id === SHOW_USER && run.state === 'done') {
+        selectedNodeId = SHOW_USER;
+        applyGraphSelection();
+        if (run.result) showRunResult(run.result);
+        break;
+      }
       selectedNodeId = selectedNodeId === id ? null : id;
       applyGraphSelection();
       break;
@@ -1445,7 +1696,7 @@ document.addEventListener('click', async (e) => {
       render();
       break;
     case 'run-workflow':
-      openRunModal();
+      startRunFlow();
       break;
     default:
       break;

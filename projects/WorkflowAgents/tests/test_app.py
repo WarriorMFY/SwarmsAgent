@@ -820,6 +820,46 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("环", err["error"])
 
+    def test_workflow_run_stream(self):
+        # 校验阶段错误仍返回普通 JSON 400
+        status, err = self.c.req("POST", "/api/workflow/run/stream", {"input": "  "})
+        self.assertEqual(status, 400)
+        self.assertIn("输入提示词", err["error"])
+
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("你是导演。")
+        role_pid = s["prompts"][0]["id"]
+        self.add_member("导演", [role_pid], "deepseek-flash")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 200)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        body = json.dumps({"input": "写个计划"}, ensure_ascii=False).encode("utf-8")
+        conn.request(
+            "POST", "/api/workflow/run/stream", body=body,
+            headers={"Content-Type": "application/json"},
+        )
+        res = conn.getresponse()
+        self.assertEqual(res.status, 200)
+        self.assertIn("application/x-ndjson", res.getheader("Content-Type") or "")
+        raw = res.read().decode("utf-8")
+        conn.close()
+
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual([e["type"] for e in events], ["start", "node_start", "node_done", "done"])
+        self.assertEqual(events[0]["order"], ["node-1"])
+        self.assertEqual(events[1]["id"], "node-1")
+        self.assertEqual(events[2]["id"], "node-1")
+        self.assertTrue(events[3]["ok"])
+        expected = "回复[你是导演。]:写个计划"
+        self.assertEqual(events[3]["output"], expected)
+        self.assertEqual(events[3]["steps"][0]["outputPrompt"], expected)
+
+        # 运行记录与日志接口同步
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(status, 200)
+        self.assertEqual(logs["node-1"][-1]["outputPrompt"], expected)
+
     def test_persistence_and_restart(self):
         self.add_model("deepseek-flash", "sk-1")
         _, s = self.add_prompt("持久化测试")

@@ -686,6 +686,52 @@ body {
   letter-spacing: 0.1em;
 }
 .graph-wrap { position: relative; min-height: 430px; display: flex; align-items: center; justify-content: center; }
+.graph-run-btn {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  z-index: 4;
+  box-shadow: 0 10px 24px -12px rgba(0, 0, 0, 0.9);
+}
+.graph-hud {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 4;
+  width: 220px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: rgba(15, 14, 12, 0.88);
+  border: 1px solid var(--line-gold);
+  border-radius: 10px;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+.graph-hud-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.graph-hud-status {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  color: var(--gold-bright);
+}
+.graph-hud-pct { font-family: var(--mono); font-size: 10px; color: var(--text-mut); }
+.graph-hud-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(201, 169, 106, 0.16);
+  overflow: hidden;
+}
+.graph-hud-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, #8d7648, #e9d4a3);
+  transition: width 0.35s ease;
+}
+.graph-hud[data-state="error"] { border-color: rgba(192, 106, 96, 0.55); }
+.graph-hud[data-state="error"] .graph-hud-status { color: #e0a39b; }
 .graph-wrap svg { width: 100%; height: auto; max-height: 520px; display: block; }
 .graph-legend {
   display: flex;
@@ -724,12 +770,51 @@ body {
   pointer-events: none;
 }
 .node.active .node-role { fill: var(--gold-bright); }
+.node.state-waiting .node-circle,
+.node.state-ready .node-circle,
+.node.state-running .node-circle {
+  stroke: var(--gold-bright);
+  stroke-width: 1.6;
+  fill: #1b1813;
+  filter: drop-shadow(0 0 10px rgba(201, 169, 106, 0.4));
+}
+.node.state-waiting .node-circle,
+.node.state-ready .node-circle { animation: nodePulse 1.6s ease-in-out infinite; }
+.node.state-running .node-circle { animation: nodePulse 1.1s ease-in-out infinite; }
+.node.state-done .node-circle { stroke: rgba(201, 169, 106, 0.65); }
+.node.state-error .node-circle {
+  stroke: rgba(192, 106, 96, 0.85);
+  fill: #1b1211;
+  filter: drop-shadow(0 0 8px rgba(192, 106, 96, 0.35));
+}
+@keyframes nodePulse {
+  0%, 100% { filter: drop-shadow(0 0 4px rgba(201, 169, 106, 0.22)); }
+  50% { filter: drop-shadow(0 0 12px rgba(233, 212, 163, 0.55)); }
+}
 .node .node-ring {
   fill: none;
   stroke: rgba(201, 169, 106, 0.22);
   stroke-width: 0.7;
   stroke-dasharray: 2 4;
 }
+.node-bubble { pointer-events: none; }
+.node-bubble rect { fill: #15130f; stroke: rgba(201, 169, 106, 0.55); stroke-width: 0.8; }
+.node-bubble text {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.03em;
+  fill: #d8c9a6;
+}
+.node-bubble.bubble-waiting rect { stroke: rgba(201, 169, 106, 0.85); }
+.node-bubble.bubble-waiting text,
+.node-bubble.bubble-ready text { fill: var(--gold-bright); }
+.node-bubble.bubble-ready rect { fill: #1d1a12; stroke: var(--gold-bright); }
+.node-bubble.bubble-running rect { stroke: rgba(233, 212, 163, 0.85); }
+.node-bubble.bubble-running text { fill: var(--gold-bright); }
+.node-bubble.bubble-done rect { stroke: rgba(143, 170, 132, 0.55); }
+.node-bubble.bubble-done text { fill: #a9bfa0; }
+.node-bubble.bubble-error rect { stroke: rgba(192, 106, 96, 0.8); }
+.node-bubble.bubble-error text { fill: #e0a39b; }
 .pipe-casing {
   fill: none;
   stroke: #0b0a08;
@@ -741,6 +826,19 @@ body {
   stroke-width: 6.5;
   stroke-linecap: butt;
   transition: filter 0.2s;
+}
+.edge-group.state-idle .pipe-casing { opacity: 0.5; stroke-dasharray: 4 6; }
+.edge-group.state-idle .pipe-body { opacity: 0.48; stroke-dasharray: 4 6; }
+.edge-group.state-done .pipe-body { filter: drop-shadow(0 0 4px rgba(201, 169, 106, 0.22)); }
+.edge-group.state-flow .pipe-casing { opacity: 1; }
+.edge-group.state-flow .pipe-body {
+  stroke-dasharray: 9 7;
+  animation: pipeFlow 0.7s linear infinite;
+  filter: drop-shadow(0 0 7px rgba(233, 212, 163, 0.55)) brightness(1.18);
+}
+@keyframes pipeFlow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -16; }
 }
 .pipe-body.hl,
 .edge-group:hover .pipe-body {
