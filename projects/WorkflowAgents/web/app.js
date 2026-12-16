@@ -1,15 +1,22 @@
 /* Prompt Atelier frontend */
 'use strict';
 
-const state = { prompts: [], models: [], members: [], workflow: [], logs: {} };
+const state = { prompts: [], models: [], members: [], workflow: [], runs: [] };
 let currentView = 'models';
 let selectedNodeId = null;
 let nodePageId = null;
 let activeModal = null;
+let detailRunId = null;
+let lastViewKey = '';
+let runsReqSeq = 0;
+let renderScheduled = false;
+let liveUpdateScheduled = false;
 const revealedKeys = new Set();
 let availableTools = [];
 const run = {
   state: 'idle', // idle | awaiting_input | running | done | error
+  runId: null,
+  live: null, // 当前运行的本地实时记录（与服务端 runs 合并展示）
   activeNodeId: null,
   nodeStatus: {},
   toolEvents: {},
@@ -117,6 +124,12 @@ function promptContent(id) {
   return found ? found.content : '';
 }
 
+function compactText(value, limit = 48) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(text);
+  return chars.length > limit ? `${chars.slice(0, limit).join('')}…` : text;
+}
+
 function toolOptionsHTML(selected) {
   const chosen = Array.isArray(selected) ? selected : [];
   if (!availableTools.length) return '<div class="field-hint">暂无可用工具</div>';
@@ -135,15 +148,25 @@ function toolTraceHTML(toolCalls) {
   return `
     <div class="run-block">
       <span class="field-label">工具调用 TOOL CALLS · ${String(toolCalls.length).padStart(2, '0')}</span>
-      <div class="tool-trace-list">${toolCalls.map((call) => `
-        <div class="tool-trace-item${call.ok === false ? ' is-error' : ''}">
-          <div class="tool-trace-head">
-            <span class="tool-trace-name">${esc(call.name || '')}</span>
-            <span class="tool-trace-meta">ROUND ${esc(call.round ?? 1)} · ${Number(call.latencyMs || 0)} ms${call.ok === false ? ' · FAILED' : ''}</span>
+      <div class="tool-trace-list">${toolCalls.map((call) => {
+        const ok = call.ok !== false;
+        const argsPreview = compactText(call.arguments, 44);
+        return `
+        <details class="tool-trace-item${ok ? '' : ' is-error'}">
+          <summary class="tool-trace-head">
+            <span class="tool-trace-main">
+              <span class="tool-trace-meta">ROUND ${esc(call.round ?? 1)}</span>
+              <span class="tool-trace-name">${esc(call.name || '')}</span>
+              <span class="tool-trace-summary" title="${esc(call.arguments || '')}">${esc(argsPreview)}</span>
+            </span>
+            <span class="tool-trace-meta">${ok ? 'OK' : 'FAILED'} · ${Number(call.latencyMs || 0)} ms</span>
+          </summary>
+          <div class="tool-trace-body">
+            <div class="tool-trace-row"><span class="tool-trace-tag">ARGS</span><code>${esc(call.arguments || '')}</code></div>
+            <div class="tool-trace-row"><span class="tool-trace-tag">RESULT</span><code>${esc(call.result || '')}</code></div>
           </div>
-          <div class="tool-trace-row"><span class="tool-trace-tag">ARGS</span><code>${esc(call.arguments || '')}</code></div>
-          <div class="tool-trace-row"><span class="tool-trace-tag">RESULT</span><code>${esc(call.result || '')}</code></div>
-        </div>`).join('')}</div>
+        </details>`;
+      }).join('')}</div>
     </div>`;
 }
 
@@ -156,13 +179,64 @@ async function loadTools() {
   }
 }
 
-async function refreshLogs() {
+async function refreshRuns() {
+  const seq = ++runsReqSeq;
   try {
-    const logs = await api('GET', '/api/log');
-    state.logs = logs && typeof logs === 'object' && !Array.isArray(logs) ? logs : {};
+    const data = await api('GET', '/api/log');
+    if (seq !== runsReqSeq) return; // 丢弃乱序返回的旧响应
+    state.runs = data && Array.isArray(data.runs) ? data.runs : [];
   } catch {
     // 初始化或刷新失败时保留已有缓存
   }
+}
+
+function displayRuns() {
+  const list = [...state.runs];
+  const live = run.live;
+  if (live && live.runId) {
+    const idx = list.findIndex((item) => item.runId === live.runId);
+    if (idx >= 0) list[idx] = live;
+    else list.push(live);
+  }
+  return list;
+}
+
+function scheduleRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    render();
+    refreshDetailModal();
+  });
+}
+
+function scheduleLiveUpdate() {
+  if (liveUpdateScheduled) return;
+  liveUpdateScheduled = true;
+  requestAnimationFrame(() => {
+    liveUpdateScheduled = false;
+    updateWorkflowLive();
+  });
+}
+
+function updateWorkflowLive() {
+  refreshDetailModal();
+  if (currentView !== 'workflow' || nodePageId) return;
+  const hud = document.querySelector('#view-root .graph-hud');
+  if (hud) {
+    const html = runHUDHTML();
+    if (html) hud.outerHTML = html;
+  }
+  const historyCard = document.querySelector('#view-root .run-history-card');
+  if (historyCard) historyCard.outerHTML = runHistoryHTML();
+}
+
+function finishLiveRun() {
+  refreshRuns().then(() => {
+    run.live = null;
+    scheduleRender();
+  });
 }
 
 async function copyText(text, okMessage) {
@@ -231,6 +305,7 @@ function closeModal() {
   const overlay = activeModal;
   if (!overlay) return;
   activeModal = null;
+  detailRunId = null;
   overlay.remove();
   if (overlay._dismiss) {
     const fn = overlay._dismiss;
@@ -359,7 +434,7 @@ function renderHeader() {
   if (node) {
     $('#page-eyebrow').textContent = `03 / NODE · ${node.id.toUpperCase()}`;
     $('#page-title').textContent = `${node.memberId} · 节点`;
-    $('#page-desc').textContent = '在此配置节点成员、流向与任务提示词，并追踪运行记录。';
+    $('#page-desc').textContent = '在此配置节点成员、流向与任务提示词。';
     actions.innerHTML = `<button type="button" class="btn btn-ghost" data-action="close-node-page">← 返回工作流</button>`;
     return;
   }
@@ -377,9 +452,14 @@ function renderHeader() {
 
 function renderView() {
   const root = $('#view-root');
-  root.classList.remove('view');
-  void root.offsetWidth;
-  root.classList.add('view');
+  const viewKey = `${currentView}:${nodePageId || ''}`;
+  // 仅在切换视图/进入或退出节点页时播放入场动画，避免运行中重绘时整页闪烁
+  if (viewKey !== lastViewKey) {
+    lastViewKey = viewKey;
+    root.classList.remove('view');
+    void root.offsetWidth;
+    root.classList.add('view');
+  }
   if (currentView === 'models') {
     root.innerHTML = modelsHTML();
   } else if (currentView === 'members') {
@@ -848,6 +928,222 @@ function nodeRefLabel(id) {
   return String(id || '');
 }
 
+/* ---------- run history ---------- */
+function runStatusLabel(status) {
+  if (status === 'success') return '成功';
+  if (status === 'failed') return '失败';
+  if (status === 'running') return '运行中';
+  return status || '未知';
+}
+
+function formatDateTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function runDurationMs(run) {
+  const start = Date.parse(run.startedAt || '');
+  const end = run.endedAt ? Date.parse(run.endedAt) : Date.now();
+  if (Number.isNaN(start) || Number.isNaN(end)) return 0;
+  return Math.max(0, end - start);
+}
+
+function runHistoryHTML() {
+  const runs = displayRuns().reverse();
+  const list = runs.length ? runs.map((run) => {
+    const status = run.status || 'running';
+    const failed = status === 'failed';
+    const preview = failed
+      ? compactText(`失败：${run.error || '运行失败'}`, 56)
+      : compactText(run.output || run.input || '（无内容）', 56);
+    const steps = Array.isArray(run.events) ? run.events.length : 0;
+    const meta = `${formatDateTime(run.startedAt)} · ${status === 'running' ? '进行中' : `${(runDurationMs(run) / 1000).toFixed(1)} s`} · ${steps} 步`;
+    return `
+      <div class="conn-item run-history-item${failed ? ' is-error' : ''}" data-action="open-run" data-run-id="${esc(run.runId || '')}">
+        <div class="run-history-head">
+          <span class="conn-id">${esc(run.runId || '')}</span>
+          <span class="run-status" data-status="${esc(status)}">${esc(runStatusLabel(status))}</span>
+        </div>
+        <div class="run-history-meta">${esc(meta)}</div>
+        <div class="run-history-preview" title="${esc(preview)}">${esc(preview)}</div>
+      </div>`;
+  }).join('') : '<div class="field-hint">暂无运行记录，运行工作流后将在此归档。</div>';
+  return `
+    <section class="panel side-card run-history-card">
+      <div class="side-head side-head-row">
+        <div>
+          <div class="section-label">RUN HISTORY <span class="count">${String(runs.length).padStart(2, '0')}</span></div>
+          <h2 class="side-title serif">运行历史</h2>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="refresh-runs">刷新</button>
+      </div>
+      <div class="run-history-list">${list}</div>
+    </section>`;
+}
+
+function messageSnapshotHTML(messages) {
+  if (!Array.isArray(messages) || !messages.length) return '<div class="run-text run-muted">（无输入消息）</div>';
+  return `<div class="run-msg-list">${messages.map((msg) => {
+    const m = msg && typeof msg === 'object' ? msg : {};
+    const role = String(m.role || 'unknown').toUpperCase();
+    const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+    const callText = calls.map((call) => {
+      const fn = call && call.function ? call.function : {};
+      return `→ tool_call ${fn.name || ''}(${fn.arguments || ''})`;
+    }).join('\n');
+    const content = [m.content == null ? '' : String(m.content), callText].filter(Boolean).join('\n');
+    return `<div class="run-msg">
+      <span class="run-msg-role" data-role="${esc(role)}">${esc(role)}</span>
+      <pre class="run-msg-content">${esc(content || '（空）')}</pre>
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function runEventHTML(event) {
+  const seqRaw = String(event.seq ?? '');
+  const seq = seqRaw.padStart(2, '0');
+  const ok = event.ok !== false;
+  const errorBlock = ok ? '' : `
+    <div class="run-block">
+      <span class="field-label">错误信息 ERROR</span>
+      <div class="run-text run-error">${esc(event.error || '调用失败')}</div>
+    </div>`;
+  if (event.type === 'model_call') {
+    const reasoning = event.reasoning
+      ? `<div class="run-text">${esc(event.reasoning)}</div>`
+      : '<div class="run-text run-muted">（模型未返回思考内容）</div>';
+    const output = event.output
+      ? `<div class="run-text run-output">${esc(event.output)}</div>`
+      : '<div class="run-text run-muted">（无文本输出）</div>';
+    return `
+      <details class="run-item run-event${ok ? '' : ' is-error'}" data-seq="${esc(seqRaw)}">
+        <summary class="run-head run-summary">
+          <span class="run-index">#${seq} · MODEL</span>
+          <span class="run-summary-preview">${esc(event.nodeId || '')} · ${esc(event.memberId || '')} · ROUND ${esc(event.round ?? 1)} · ${esc(event.model || '')}</span>
+          <span class="run-summary-meta">${ok ? 'OK' : 'FAILED'} · ${Number(event.latencyMs || 0)} ms</span>
+        </summary>
+        <div class="run-body">
+          <div class="run-block">
+            <span class="field-label">输入 INPUT · ${Array.isArray(event.input) ? event.input.length : 0} 条消息</span>
+            ${messageSnapshotHTML(event.input)}
+          </div>
+          <div class="run-block">
+            <span class="field-label">思考 REASONING</span>
+            ${reasoning}
+          </div>
+          <div class="run-block">
+            <span class="field-label">输出 OUTPUT</span>
+            ${output}
+          </div>
+          ${errorBlock}
+        </div>
+      </details>`;
+  }
+  return `
+    <details class="run-item run-event${ok ? '' : ' is-error'}" data-seq="${esc(seqRaw)}">
+      <summary class="run-head run-summary">
+        <span class="run-index">#${seq} · TOOL</span>
+        <span class="run-summary-preview">${esc(event.nodeId || '')} · ${esc(event.memberId || '')} · ROUND ${esc(event.round ?? 1)} · ${esc(event.name || '')}</span>
+        <span class="run-summary-meta">${ok ? 'OK' : 'FAILED'} · ${Number(event.latencyMs || 0)} ms</span>
+      </summary>
+      <div class="run-body">
+        <div class="run-block">
+          <span class="field-label">输入 INPUT</span>
+          <div class="run-text">${esc(event.input || '')}</div>
+        </div>
+        <div class="run-block">
+          <span class="field-label">输出 OUTPUT</span>
+          <div class="run-text run-output">${esc(event.output || '')}</div>
+        </div>
+        ${errorBlock}
+      </div>
+    </details>`;
+}
+
+function runDetailBodyHTML(runRecord) {
+  const events = Array.isArray(runRecord.events) ? runRecord.events : [];
+  const status = runRecord.status || 'running';
+  const failed = status === 'failed';
+  const timeline = events.length
+    ? `<div class="run-list">${events.map(runEventHTML).join('')}</div>`
+    : '<div class="field-hint">本次运行暂无调用记录。</div>';
+  return `
+      <div class="form-stack">
+        <div class="run-detail-meta">
+          <div class="run-meta-item"><span class="field-label">RUN ID</span><span class="run-meta-value mono">${esc(runRecord.runId || '')}</span></div>
+          <div class="run-meta-item"><span class="field-label">状态 STATUS</span><span><span class="run-status" data-status="${esc(status)}">${esc(runStatusLabel(status))}</span></span></div>
+          <div class="run-meta-item"><span class="field-label">开始 STARTED</span><span class="run-meta-value">${esc(formatDateTime(runRecord.startedAt))}</span></div>
+          <div class="run-meta-item"><span class="field-label">结束 ENDED</span><span class="run-meta-value">${esc(formatDateTime(runRecord.endedAt))}</span></div>
+          <div class="run-meta-item"><span class="field-label">耗时 DURATION</span><span class="run-meta-value">${esc(status === 'running' ? '进行中' : `${(runDurationMs(runRecord) / 1000).toFixed(2)} s`)}</span></div>
+          <div class="run-meta-item"><span class="field-label">调用数 EVENTS</span><span class="run-meta-value">${esc(events.length)}</span></div>
+        </div>
+        <div class="run-block">
+          <span class="field-label">运行输入 INPUT</span>
+          <div class="run-text">${esc(runRecord.input || '')}</div>
+        </div>
+        ${failed ? `
+        <div class="run-block">
+          <span class="field-label">错误信息 ERROR</span>
+          <div class="run-text run-error">${esc(runRecord.error || '运行失败')}</div>
+        </div>` : `
+        <div class="run-block">
+          <span class="field-label">最终结果 OUTPUT</span>
+          <div class="run-text run-output">${esc(runRecord.output || (status === 'running' ? '（运行中）' : '（无输出）'))}</div>
+        </div>`}
+        <div class="run-block">
+          <span class="field-label">时间线 TIMELINE · ${String(events.length).padStart(2, '0')}</span>
+          ${timeline}
+        </div>
+      </div>`;
+}
+
+function showRunDetail(runRecord) {
+  showModal({
+    kicker: 'RUN DETAIL',
+    title: '运行详情',
+    wide: true,
+    contentHTML: runDetailBodyHTML(runRecord),
+    footerHTML: `
+      <div class="modal-actions">
+        <button type="button" class="btn btn-gold" data-modal-close>关闭</button>
+      </div>`,
+  });
+  detailRunId = runRecord.runId || null;
+}
+
+function refreshDetailModal() {
+  if (!detailRunId || !activeModal) return;
+  const record = displayRuns().find((item) => item.runId === detailRunId);
+  if (!record) return;
+  const body = activeModal.querySelector('.modal-body');
+  if (!body) return;
+  // 保留已展开的事件与滚动位置，避免实时刷新时干扰阅读
+  const openSeqs = new Set(
+    Array.from(body.querySelectorAll('details.run-event[open]')).map((el) => el.dataset.seq)
+  );
+  const scrollTop = body.scrollTop;
+  body.innerHTML = runDetailBodyHTML(record);
+  if (openSeqs.size) {
+    body.querySelectorAll('details.run-event').forEach((el) => {
+      if (openSeqs.has(el.dataset.seq)) el.setAttribute('open', '');
+    });
+  }
+  body.scrollTop = scrollTop;
+}
+
+async function openRunDetail(runId) {
+  await refreshRuns();
+  const found = displayRuns().find((item) => item.runId === runId);
+  if (!found) {
+    toast('运行记录不存在或已刷新', 'error');
+    return;
+  }
+  showRunDetail(found);
+}
+
 function runHUDHTML() {
   if (run.state === 'idle') return '';
   let status = '';
@@ -959,6 +1255,7 @@ function workflowHTML() {
           </div>
           <div class="conn-list">${nodeList}</div>
         </section>
+        ${runHistoryHTML()}
       </div>
     </div>`;
 }
@@ -1180,9 +1477,6 @@ function openNodePage(id) {
   selectedNodeId = id;
   nodePageId = id;
   render();
-  refreshLogs().then(() => {
-    if (nodePageId === id) render();
-  });
 }
 
 function nodePageHTML(node) {
@@ -1192,7 +1486,6 @@ function nodePageHTML(node) {
     .filter((p) => p.content);
   const inbound = state.workflow.filter((n) => n.to === node.id).map((n) => n.id);
   const outbound = state.workflow.filter((n) => n.from === node.id).map((n) => n.id);
-  const runs = Array.isArray(state.logs[node.id]) ? state.logs[node.id] : [];
   const budget = Number.isInteger(node.taskMaxTokens) && node.taskMaxTokens > 0 ? node.taskMaxTokens : 1024;
   const toolRounds = Number.isInteger(node.toolMaxRounds) && node.toolMaxRounds > 0 ? node.toolMaxRounds : 8;
   const selectedTools = Array.isArray(node.toolNames) ? node.toolNames : [];
@@ -1208,27 +1501,6 @@ function nodePageHTML(node) {
     `<option value="${SHOW_USER}" ${node.to === SHOW_USER ? 'selected' : ''}>展示给用户</option>`,
     ...otherNodes.map((n) => `<option value="${esc(n.id)}" ${node.to === n.id ? 'selected' : ''}>${esc(n.id)} · ${esc(n.memberId)}</option>`),
   ].join('');
-  const runBody = runs.length
-    ? `<div class="run-list">${runs.map((run, index) => `
-        <article class="run-item">
-          <div class="run-head">
-            <span class="run-index">RUN ${String(index + 1).padStart(2, '0')}</span>
-          </div>
-          <div class="run-block">
-            <span class="field-label">输入提示词 INPUT</span>
-            <div class="run-text">${esc(run.inputPrompt || '')}</div>
-          </div>
-          <div class="run-block">
-            <span class="field-label">输出提示词 OUTPUT</span>
-            <div class="run-text run-output">${esc(run.outputPrompt || '')}</div>
-          </div>
-          ${toolTraceHTML(run.toolCalls)}
-        </article>`).join('')}</div>`
-    : `<div class="empty empty-sm">
-        <div class="empty-diamond"></div>
-        <h3 class="empty-title serif">暂无运行记录</h3>
-        <p class="empty-desc">运行完成后将在此显示输入与输出提示词。</p>
-      </div>`;
   return `
     <div class="node-page">
       <section class="panel node-card">
@@ -1297,13 +1569,6 @@ function nodePageHTML(node) {
           <div class="node-link-row">${inbound.length ? `上游节点：${inbound.map(esc).join('、')}` : '无节点指向该节点'}</div>
           <div class="node-link-row">${outbound.length ? `下游节点：${outbound.map(esc).join('、')}` : '该节点未指向其他节点'}</div>
         </div>
-      </section>
-      <section class="panel node-runs">
-        <div class="side-head">
-          <div class="section-label">RUNS <span class="count">${String(runs.length).padStart(2, '0')}</span></div>
-          <h2 class="side-title serif">运行记录</h2>
-        </div>
-        ${runBody}
       </section>
     </div>`;
 }
@@ -1427,6 +1692,8 @@ async function handleDeleteNode(id) {
 
 function resetRunState() {
   run.state = 'idle';
+  run.runId = null;
+  run.live = null;
   run.activeNodeId = null;
   run.nodeStatus = {};
   run.toolEvents = {};
@@ -1487,15 +1754,34 @@ function handleRunEvent(event) {
   if (!event || typeof event !== 'object') return;
   switch (event.type) {
     case 'start':
+      run.runId = event.runId || null;
       run.order = Array.isArray(event.order) ? event.order : [];
       run.total = Number(event.total) || run.order.length || state.workflow.length;
-      render();
+      run.live = {
+        runId: run.runId,
+        startedAt: event.startedAt || new Date().toISOString(),
+        endedAt: null,
+        status: 'running',
+        input: event.input || '',
+        output: '',
+        error: '',
+        events: [],
+      };
+      scheduleRender();
       break;
+    case 'run_event': {
+      const item = event.event;
+      if (run.live && item && typeof item === 'object') {
+        run.live.events.push(item);
+        scheduleLiveUpdate();
+      }
+      break;
+    }
     case 'node_start':
       run.activeNodeId = event.id;
       run.nodeStatus[event.id] = 'running';
       if (event.total) run.total = Number(event.total);
-      render();
+      scheduleRender();
       break;
     case 'node_tool_call':
       if (event.id) {
@@ -1509,7 +1795,7 @@ function handleRunEvent(event) {
           ok: null,
           latencyMs: 0,
         });
-        render();
+        scheduleLiveUpdate();
       }
       break;
     case 'node_tool_result':
@@ -1528,7 +1814,7 @@ function handleRunEvent(event) {
         entry.ok = event.ok !== false;
         entry.error = event.error || '';
         entry.latencyMs = Number(event.latencyMs || 0);
-        render();
+        scheduleLiveUpdate();
       }
       break;
     case 'node_done':
@@ -1536,31 +1822,43 @@ function handleRunEvent(event) {
       if (event.index) run.doneCount = Number(event.index);
       if (event.total) run.total = Number(event.total);
       run.activeNodeId = null;
-      render();
+      scheduleRender();
       break;
     case 'node_error':
       run.nodeStatus[event.id] = 'error';
       run.activeNodeId = null;
-      render();
+      scheduleRender();
       break;
     case 'error':
+      if (run.live) {
+        run.live.status = 'failed';
+        run.live.error = event.error || '运行失败';
+        run.live.endedAt = run.live.endedAt || new Date().toISOString();
+      }
       run.state = 'error';
       run.activeNodeId = null;
-      render();
+      scheduleRender();
       toast(event.error || '工作流运行失败', 'error');
+      finishLiveRun();
       break;
     case 'done':
+      if (run.live) {
+        run.live.status = 'success';
+        run.live.output = event.output || '';
+        run.live.endedAt = event.endedAt || new Date().toISOString();
+      }
       run.state = 'done';
       run.activeNodeId = null;
       run.result = {
         ok: true,
+        runId: event.runId || run.runId,
         output: event.output || '',
         steps: Array.isArray(event.steps) ? event.steps : [],
       };
       run.total = run.result.steps.length || run.total;
       run.doneCount = run.total;
-      render();
-      refreshLogs();
+      scheduleRender();
+      finishLiveRun();
       break;
     default:
       break;
@@ -1569,6 +1867,7 @@ function handleRunEvent(event) {
 
 async function runWorkflowStream(input) {
   run.state = 'running';
+  run.live = null;
   run.activeNodeId = null;
   run.nodeStatus = {};
   run.toolEvents = {};
@@ -1667,6 +1966,7 @@ function showRunResult(result) {
     wide: true,
     contentHTML: `
       <div class="form-stack">
+        ${result.runId ? `<div class="run-meta-item"><span class="field-label">RUN ID</span><span class="run-meta-value mono">${esc(result.runId)}</span></div>` : ''}
         <div class="run-block">
           <span class="field-label">最终输出 SHOW USER</span>
           <div class="run-text run-output">${esc(result.output || '')}</div>
@@ -1831,6 +2131,13 @@ document.addEventListener('click', async (e) => {
     case 'run-workflow':
       startRunFlow();
       break;
+    case 'open-run':
+      await openRunDetail(el.dataset.runId);
+      break;
+    case 'refresh-runs':
+      await refreshRuns();
+      render();
+      break;
     default:
       break;
   }
@@ -1848,7 +2155,7 @@ async function init() {
   try {
     const data = await api('GET', '/api/state');
     applyState(data);
-    await Promise.all([refreshLogs(), loadTools()]);
+    await Promise.all([refreshRuns(), loadTools()]);
     render();
   } catch (err) {
     toast(err.message, 'error');

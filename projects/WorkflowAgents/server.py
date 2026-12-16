@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import hashlib
 import json
 import mimetypes
@@ -59,6 +60,11 @@ FIELDS = ("prompts", "models", "members", "workflow")
 
 USER_INPUT = "UserInput"
 SHOW_USER = "ShowUser"
+
+
+def _now_iso() -> str:
+    """带本地时区的 ISO 8601 时间戳（毫秒精度）。"""
+    return datetime.datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
 def _migrate_workflow(items: list) -> list:
@@ -225,6 +231,10 @@ def _chat(
         if not isinstance(tool_calls, list):
             tool_calls = []
         finish_reason = choice.get("finish_reason")
+        raw_reasoning = message.get("reasoning_content")
+        if raw_reasoning is None:
+            raw_reasoning = message.get("reasoning")
+        reasoning = "" if raw_reasoning is None else str(raw_reasoning)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise ApiError(502, "模型服务返回格式异常，无法解析回复")
     if not reply and not tool_calls:
@@ -238,6 +248,7 @@ def _chat(
     return {
         "reply": reply,
         "content": content,
+        "reasoning": reasoning,
         "message": message,
         "toolCalls": tool_calls,
         "latencyMs": latency_ms,
@@ -343,7 +354,7 @@ class Store:
         self.lock = threading.RLock()
         self._test_tokens: dict[str, dict] = {}
         self.data = self._load()
-        self.logs = self._load_logs()
+        self.runs: list[dict] = self._load_runs()
 
     # ---------- connectivity test tokens ----------
     def _prune_tokens(self) -> None:
@@ -421,25 +432,41 @@ class Store:
             self._write(data)
         return data
 
-    def _load_logs(self) -> dict:
+    def _load_runs(self) -> list[dict]:
+        """加载运行记录（runs 列表）；旧版按节点归档的日志直接丢弃重建。"""
         if not self.log_path.exists() or self.log_path.stat().st_size == 0:
-            logs = {}
-            self._write_logs(logs)
-            return logs
+            runs: list[dict] = []
+            self._atomic_write(self.log_path, {"runs": runs})
+            return runs
         try:
             raw = json.loads(self.log_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"日志文件不是合法 JSON：{self.log_path} ({exc})") from exc
-        if not isinstance(raw, dict):
-            raise RuntimeError(f"日志文件顶层必须是对象：{self.log_path}")
-        logs: dict[str, list] = {}
-        for node_id, records in raw.items():
-            if records is None:
-                records = []
-            if not isinstance(records, list):
-                raise RuntimeError(f"日志文件字段 {node_id} 必须是列表：{self.log_path}")
-            logs[str(node_id)] = records
-        return logs
+        if isinstance(raw, dict) and isinstance(raw.get("runs"), list):
+            runs = [run for run in raw["runs"] if isinstance(run, dict)]
+            if self._settle_interrupted_runs(runs):
+                self._atomic_write(self.log_path, {"runs": runs})
+            return runs
+        runs = []
+        self._atomic_write(self.log_path, {"runs": runs})
+        return runs
+
+    @staticmethod
+    def _settle_interrupted_runs(runs: list[dict]) -> bool:
+        """服务重启后遗留的 running 记录已不可能继续，标记为失败并补结束时间。"""
+        changed = False
+        for run in runs:
+            if run.get("status") != "running":
+                continue
+            run["status"] = "failed"
+            if not run.get("error"):
+                run["error"] = "运行中断（服务重启或进程退出）"
+            if not run.get("endedAt"):
+                events = run.get("events") or []
+                last = events[-1] if events and isinstance(events[-1], dict) else {}
+                run["endedAt"] = last.get("at") or run.get("startedAt") or _now_iso()
+            changed = True
+        return changed
 
     def _atomic_write(self, path: Path, data: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -450,7 +477,15 @@ class Store:
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, path)
+            # Windows 下目标文件可能被杀毒/编辑器/读取者短暂占用，os.replace 会报 PermissionError，退避重试
+            for attempt in range(10):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -461,8 +496,15 @@ class Store:
     def _write(self, data: dict) -> None:
         self._atomic_write(self.path, data)
 
-    def _write_logs(self, logs: dict) -> None:
-        self._atomic_write(self.log_path, logs)
+    def _write_runs(self) -> None:
+        self._atomic_write(self.log_path, {"runs": self.runs})
+
+    def _save_runs(self) -> None:
+        """落盘运行记录；瞬时写盘失败只告警不中断运行，内存记录完整，下次写入时补落盘。"""
+        try:
+            self._write_runs()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] 写入运行记录失败（下次写入时重试）：{exc}", flush=True)
 
     def _commit(self) -> dict:
         self._write(self.data)
@@ -472,9 +514,9 @@ class Store:
         with self.lock:
             return copy.deepcopy(self.data)
 
-    def logs_snapshot(self) -> dict:
+    def runs_snapshot(self) -> dict:
         with self.lock:
-            return copy.deepcopy(self.logs)
+            return {"runs": copy.deepcopy(self.runs)}
 
     # ---------- lookups ----------
     def _find_model(self, name: str):
@@ -842,9 +884,6 @@ class Store:
             if refs:
                 raise ApiError(409, f"节点正被节点 {'、'.join(refs)} 引用，请先调整工作流")
             self.data["workflow"] = [n for n in self.data["workflow"] if n is not node]
-            if nid in self.logs:
-                self.logs.pop(nid, None)
-                self._write_logs(self.logs)
             return self._commit()
 
     # ---------- workflow run ----------
@@ -943,84 +982,167 @@ class Store:
                     "sources": [src for src in incoming.get(nid, []) if src in node_map],
                 })
 
+        run_id = (
+            f"run-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-"
+            f"{secrets.token_hex(2)}"
+        )
+        record: dict = {
+            "runId": run_id,
+            "startedAt": _now_iso(),
+            "endedAt": None,
+            "status": "running",
+            "input": user_input,
+            "output": "",
+            "error": "",
+            "events": [],
+        }
+        with self.lock:
+            self.runs.append(record)
+            self._save_runs()
+
+        def record_event(event: dict) -> None:
+            with self.lock:
+                stored = {"seq": len(record["events"]) + 1, **event}
+                record["events"].append(stored)
+                self._save_runs()
+            if on_event:
+                on_event({"type": "run_event", "runId": run_id, "event": stored})
+
+        def finish_run(status: str, *, output: str = "", error: str = "") -> None:
+            with self.lock:
+                record["status"] = status
+                record["endedAt"] = _now_iso()
+                record["output"] = output
+                record["error"] = error
+                self._save_runs()
+
         outputs: dict[str, str] = {}
         steps = []
         total = len(plan)
         if on_event:
-            on_event({"type": "start", "order": [item["id"] for item in plan], "total": total})
-        for index, item in enumerate(plan, start=1):
-            nid = item["id"]
-            upstream = [outputs[src] for src in item["sources"] if src in outputs]
-            node_input = "\n\n".join(upstream) if upstream else user_input
-            messages = []
-            if item["system"]:
-                messages.append({"role": "system", "content": item["system"]})
-            messages.append({"role": "user", "content": node_input})
-            input_prompt = f"{item['system']}\n\n{node_input}" if item["system"] else node_input
-            if on_event:
-                on_event({
-                    "type": "node_start", "id": nid, "memberId": item["role"],
-                    "index": index, "total": total,
-                })
-            tool_trace: list[dict] = []
-            try:
-                reply, latency_ms = self._run_node_loop(
-                    item, messages, nid, index, total, tool_trace, on_event
-                )
-            except ApiError as exc:
+            on_event({
+                "type": "start", "runId": run_id, "startedAt": record["startedAt"],
+                "input": user_input, "order": [item["id"] for item in plan], "total": total,
+            })
+        try:
+            for index, item in enumerate(plan, start=1):
+                nid = item["id"]
+                upstream = [outputs[src] for src in item["sources"] if src in outputs]
+                node_input = "\n\n".join(upstream) if upstream else user_input
+                messages = []
+                if item["system"]:
+                    messages.append({"role": "system", "content": item["system"]})
+                messages.append({"role": "user", "content": node_input})
+                input_prompt = f"{item['system']}\n\n{node_input}" if item["system"] else node_input
                 if on_event:
                     on_event({
-                        "type": "node_error", "id": nid, "memberId": item["role"],
-                        "index": index, "total": total, "error": exc.message,
+                        "type": "node_start", "runId": run_id, "id": nid,
+                        "memberId": item["role"], "index": index, "total": total,
                     })
-                raise ApiError(exc.status, f"节点 {nid} 运行失败：{exc.message}")
-            outputs[nid] = reply
-            with self.lock:
-                if self._find_node(nid) is None:
-                    raise ApiError(409, f"节点 {nid} 已被删除，运行已中止")
-                self.logs.setdefault(nid, []).append({
+                node_started = time.monotonic()
+                tool_trace: list[dict] = []
+                try:
+                    reply, latency_ms = self._run_node_loop(
+                        item, messages, nid, tool_trace, record_event, on_event
+                    )
+                except ApiError as exc:
+                    failure_latency = int((time.monotonic() - node_started) * 1000)
+                    if on_event:
+                        on_event({
+                            "type": "node_error", "runId": run_id, "id": nid,
+                            "memberId": item["role"], "index": index, "total": total,
+                            "error": exc.message, "latencyMs": failure_latency,
+                            "toolCalls": tool_trace,
+                        })
+                    raise ApiError(exc.status, f"节点 {nid} 运行失败：{exc.message}")
+                outputs[nid] = reply
+                with self.lock:
+                    if self._find_node(nid) is None:
+                        raise ApiError(409, f"节点 {nid} 已被删除，运行已中止")
+                step = {
+                    "id": nid,
+                    "memberId": item["role"],
                     "inputPrompt": input_prompt,
                     "outputPrompt": reply,
+                    "latencyMs": latency_ms,
                     "toolCalls": tool_trace,
-                })
-                self._write_logs(self.logs)
-            step = {
-                "id": nid,
-                "memberId": item["role"],
-                "inputPrompt": input_prompt,
-                "outputPrompt": reply,
-                "latencyMs": latency_ms,
-                "toolCalls": tool_trace,
-            }
-            steps.append(step)
-            if on_event:
-                on_event({
-                    "type": "node_done", "id": nid, "memberId": item["role"],
-                    "index": index, "total": total,
-                    "outputPrompt": reply, "latencyMs": latency_ms,
-                    "toolCalls": tool_trace,
-                })
+                }
+                steps.append(step)
+                if on_event:
+                    on_event({
+                        "type": "node_done", "runId": run_id, "id": nid,
+                        "memberId": item["role"], "index": index, "total": total,
+                        "outputPrompt": reply, "latencyMs": latency_ms,
+                        "toolCalls": tool_trace,
+                    })
 
-        leaves = [nid for nid in order if node_map[nid].get("to") == SHOW_USER]
-        if not leaves:
-            leaves = [nid for nid in order if nid in outputs]
-        final_output = "\n\n".join(outputs[nid] for nid in leaves if nid in outputs)
-        return {"ok": True, "output": final_output, "steps": steps}
+            leaves = [nid for nid in order if node_map[nid].get("to") == SHOW_USER]
+            if not leaves:
+                leaves = [nid for nid in order if nid in outputs]
+            final_output = "\n\n".join(outputs[nid] for nid in leaves if nid in outputs)
+        except ApiError as exc:
+            finish_run("failed", error=exc.message)
+            setattr(exc, "runId", run_id)
+            raise
+        except Exception:
+            finish_run("failed", error="服务器内部错误")
+            raise
+        finish_run("success", output=final_output)
+        return {
+            "ok": True, "runId": run_id, "output": final_output,
+            "endedAt": record["endedAt"], "steps": steps,
+        }
 
-    def _run_node_loop(self, item: dict, messages: list, nid: str, index: int, total: int, tool_trace: list, on_event=None) -> tuple[str, int]:
+    def _call_model(
+        self,
+        item: dict,
+        messages: list,
+        nid: str,
+        round_index: int,
+        record_event,
+        *,
+        tools: list | None = None,
+    ) -> dict:
+        """发起一次模型调用，并把输入-思考-输出记入运行事件时间线。"""
+        snapshot = copy.deepcopy(messages)
+        started_at = _now_iso()
+        started = time.monotonic()
+        try:
+            result = chat_run(
+                item["model"], item["apiKey"], messages,
+                max_tokens=item["maxTokens"], tools=tools,
+            )
+        except ApiError as exc:
+            record_event({
+                "type": "model_call", "at": started_at,
+                "nodeId": nid, "memberId": item["role"], "round": round_index,
+                "model": item["model"], "input": snapshot, "reasoning": "",
+                "output": "", "ok": False, "error": exc.message,
+                "latencyMs": int((time.monotonic() - started) * 1000),
+            })
+            raise
+        record_event({
+            "type": "model_call", "at": started_at,
+            "nodeId": nid, "memberId": item["role"], "round": round_index,
+            "model": item["model"], "input": snapshot,
+            "reasoning": result.get("reasoning", ""), "output": result.get("content", ""),
+            "ok": True, "error": "", "latencyMs": result["latencyMs"],
+        })
+        return result
+
+    def _run_node_loop(self, item: dict, messages: list, nid: str, tool_trace: list, record_event, on_event=None) -> tuple[str, int]:
         """节点内 agent 循环：无工具时单次调用；绑定工具时执行 tool_calls 直到模型给出最终回复。"""
         tools = item.get("tools") or []
         started = time.monotonic()
         if not tools:
-            result = chat_run(item["model"], item["apiKey"], messages, max_tokens=item["maxTokens"])
+            result = self._call_model(item, messages, nid, 1, record_event)
             return result["reply"], result["latencyMs"]
 
         allowed = {t["function"]["name"] for t in tools}
         max_rounds = item.get("toolMaxRounds", DEFAULT_TOOL_MAX_ROUNDS)
         for round_index in range(1, max_rounds + 1):
-            result = chat_run(
-                item["model"], item["apiKey"], messages,
-                max_tokens=item["maxTokens"], tools=tools,
+            result = self._call_model(
+                item, messages, nid, round_index, record_event, tools=tools
             )
             tool_calls = result["toolCalls"]
             if not tool_calls:
@@ -1044,10 +1166,11 @@ class Store:
                 if on_event:
                     on_event({
                         "type": "node_tool_call", "id": nid, "memberId": item["role"],
-                        "index": index, "total": total, "round": round_index,
-                        "callId": call_id, "name": name, "arguments": arguments,
+                        "round": round_index, "callId": call_id,
+                        "name": name, "arguments": arguments,
                     })
                 tool_started = time.monotonic()
+                tool_started_at = _now_iso()
                 ok = True
                 error = ""
                 if name not in allowed:
@@ -1075,31 +1198,22 @@ class Store:
                 if error:
                     entry["error"] = error
                 tool_trace.append(entry)
+                record_event({
+                    "type": "tool_call", "at": tool_started_at,
+                    "nodeId": nid, "memberId": item["role"], "round": round_index,
+                    "callId": call_id, "name": name, "input": arguments,
+                    "output": output, "ok": ok, "error": error, "latencyMs": tool_latency,
+                })
                 if on_event:
                     event = {
                         "type": "node_tool_result", "id": nid, "memberId": item["role"],
-                        "index": index, "total": total, "round": round_index,
-                        "callId": call_id, "name": name, "ok": ok,
+                        "round": round_index, "callId": call_id, "name": name, "ok": ok,
                         "result": output, "latencyMs": tool_latency,
                     }
                     if error:
                         event["error"] = error
                     on_event(event)
         raise ApiError(502, f"工具调用超过最大轮数（{max_rounds} 轮），已终止")
-
-    # ---------- node logs ----------
-    def append_log(self, nid: str, payload: dict) -> dict:
-        input_prompt = clean_text(payload.get("inputPrompt"), "输入提示词")
-        output_prompt = clean_text(payload.get("outputPrompt"), "输出提示词")
-        with self.lock:
-            if self._find_node(nid) is None:
-                raise ApiError(404, "节点不存在")
-            self.logs.setdefault(nid, []).append({
-                "inputPrompt": input_prompt,
-                "outputPrompt": output_prompt,
-            })
-            self._write_logs(self.logs)
-            return copy.deepcopy(self.logs)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1175,7 +1289,10 @@ class Handler(BaseHTTPRequestHandler):
             if not started:
                 self._send_json(exc.status, {"error": exc.message})
             else:
-                write_event({"type": "error", "error": exc.message})
+                write_event({
+                    "type": "error", "error": exc.message,
+                    "runId": getattr(exc, "runId", None),
+                })
             return
         except Exception:  # noqa: BLE001
             traceback.print_exc()
@@ -1223,8 +1340,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, self.store.run_workflow(payload))
             if method == "POST" and name == "run" and action == "stream":
                 return self._stream_workflow_run(payload)
-            if method == "POST" and name is not None and action == "logs":
-                return self._send_json(200, self.store.append_log(name, payload))
             if method == "PUT" and name is not None and action is None:
                 return self._send_json(200, self.store.update_node(name, payload))
             if method == "DELETE" and name is not None and action is None:
@@ -1239,7 +1354,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json(200, self.store.snapshot())
                     return
                 if path == "/api/log":
-                    self._send_json(200, self.store.logs_snapshot())
+                    self._send_json(200, self.store.runs_snapshot())
                     return
                 if path == "/api/tools":
                     self._send_json(200, tool_registry.describe_tools())

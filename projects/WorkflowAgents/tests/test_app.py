@@ -112,9 +112,12 @@ class MockLLMHandler(BaseHTTPRequestHandler):
             if any(isinstance(m, dict) and m.get("role") == "system" for m in messages)
             else "回复:" + last_user
         )
+        message = {"role": "assistant", "content": reply_text}
+        if model == "reasoner":
+            message["reasoning_content"] = "这是模型的思考过程"
         return reply(200, {
             "model": model,
-            "choices": [{"message": {"role": "assistant", "content": reply_text}}],
+            "choices": [{"message": message}],
             "usage": {"total_tokens": 58},
         })
 
@@ -687,100 +690,124 @@ class AppTest(unittest.TestCase):
         })
         self.assertEqual(status, 400)
 
-    def test_node_log_file(self):
+    def test_run_log_file(self):
         status, logs = self.c.req("GET", "/api/log")
         self.assertEqual(status, 200)
-        self.assertEqual(logs, {})
+        self.assertEqual(logs, {"runs": []})
         log_file = self.data_file.parent / "log.json"
         self.assertTrue(log_file.exists())
-        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), {"runs": []})
 
         self.add_model("deepseek-flash", "sk-1")
         _, s = self.add_prompt("p")
         pid = s["prompts"][0]["id"]
         self.add_member("导演", [pid], "deepseek-flash")
-        self.add_member("摄影", [pid], "deepseek-flash")
         status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
         self.assertEqual(status, 200)
-        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "摄影"})
-        self.assertEqual(status, 200)
 
-        # 未知节点 / 缺少字段 / 空文本 / 非文本
-        status, _ = self.c.req("POST", "/api/workflow/node-9/logs", {
+        # 不再提供节点级日志写入接口
+        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {
             "inputPrompt": "in", "outputPrompt": "out",
         })
         self.assertEqual(status, 404)
-        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {"inputPrompt": "in"})
-        self.assertEqual(status, 400)
-        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {
-            "inputPrompt": "in", "outputPrompt": "   ",
-        })
-        self.assertEqual(status, 400)
-        status, _ = self.c.req("POST", "/api/workflow/node-1/logs", {
-            "inputPrompt": 123, "outputPrompt": "out",
-        })
-        self.assertEqual(status, 400)
 
-        # 追加记录：按节点 ID 归档，写入独立 log.json
-        status, logs = self.c.req("POST", "/api/workflow/node-1/logs", {
-            "inputPrompt": "  写一份拍摄计划  ", "outputPrompt": "场景一：开场",
-        })
-        self.assertEqual(status, 200)
-        self.assertEqual(logs, {"node-1": [{
-            "inputPrompt": "写一份拍摄计划", "outputPrompt": "场景一：开场",
-        }]})
-        status, logs = self.c.req("POST", "/api/workflow/node-1/logs", {
-            "inputPrompt": "补充镜头", "outputPrompt": "镜头二：特写",
-        })
-        self.assertEqual(status, 200)
-        status, logs = self.c.req("POST", "/api/workflow/node-2/logs", {
-            "inputPrompt": "评审", "outputPrompt": "通过",
-        })
-        self.assertEqual(status, 200)
-        expected = {
-            "node-1": [
-                {"inputPrompt": "写一份拍摄计划", "outputPrompt": "场景一：开场"},
-                {"inputPrompt": "补充镜头", "outputPrompt": "镜头二：特写"},
-            ],
-            "node-2": [{"inputPrompt": "评审", "outputPrompt": "通过"}],
-        }
-        self.assertEqual(logs, expected)
-        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), expected)
-        status, logs = self.c.req("GET", "/api/log")
-        self.assertEqual(logs, expected)
-        # data.json 不包含运行记录
-        raw = json.loads(self.data_file.read_text(encoding="utf-8"))
-        self.assertEqual(list(raw.keys()), list(FIELDS_ORDER))
+    def test_run_log_load_and_legacy_discard(self):
+        import importlib.util
 
-        # 删除节点同步清理其日志
-        status, _ = self.c.req("DELETE", "/api/workflow/node-2")
-        self.assertEqual(status, 200)
-        status, logs = self.c.req("GET", "/api/log")
-        self.assertEqual(logs, {"node-1": expected["node-1"]})
-        self.assertEqual(
-            json.loads(log_file.read_text(encoding="utf-8")),
-            {"node-1": expected["node-1"]},
-        )
+        spec = importlib.util.spec_from_file_location("wf_server", SERVER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        legacy_dir = Path(self.tmpdir.name) / "legacy"
+        legacy_dir.mkdir()
+        data_file = legacy_dir / "data.json"
+        data_file.write_text(json.dumps({
+            "prompts": [], "models": [], "members": [], "workflow": [],
+        }, ensure_ascii=False), encoding="utf-8")
 
-        # 重启后从 log.json 恢复
-        self.proc.terminate()
-        self.proc.wait(timeout=5)
-        for stream in (self.proc.stdout, self.proc.stderr):
-            if stream:
-                stream.close()
-        self.proc = None
-        port2 = free_port()
-        proc2 = self._start(port2, self.data_file)
+        # 旧版按节点归档的日志直接丢弃重建为空 runs
+        log_file = legacy_dir / "log.json"
+        log_file.write_text(json.dumps({
+            "node-1": [{"inputPrompt": "in", "outputPrompt": "out"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        store = module.Store(data_file)
+        self.assertEqual(store.runs_snapshot(), {"runs": []})
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), {"runs": []})
+
+        # 合法 runs 文件重启后原样恢复
+        saved = {"runs": [{
+            "runId": "run-20261216-120000-abcd",
+            "startedAt": "2026-12-16T12:00:00.000+08:00",
+            "endedAt": "2026-12-16T12:00:01.000+08:00",
+            "status": "success",
+            "input": "任务", "output": "结果", "error": "",
+            "events": [],
+        }]}
+        log_file.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+        store2 = module.Store(data_file)
+        self.assertEqual(store2.runs_snapshot(), saved)
+
+        # 遗留的 running 记录（服务重启前未收尾）加载时标记为失败并补结束时间
+        interrupted = {"runs": [{
+            "runId": "run-20261216-120001-beef",
+            "startedAt": "2026-12-16T12:00:01.000+08:00",
+            "endedAt": None,
+            "status": "running",
+            "input": "任务", "output": "", "error": "",
+            "events": [{"seq": 1, "type": "model_call", "at": "2026-12-16T12:00:02.000+08:00"}],
+        }]}
+        log_file.write_text(json.dumps(interrupted, ensure_ascii=False), encoding="utf-8")
+        store3 = module.Store(data_file)
+        settled = store3.runs_snapshot()["runs"][0]
+        self.assertEqual(settled["status"], "failed")
+        self.assertEqual(settled["endedAt"], "2026-12-16T12:00:02.000+08:00")
+        self.assertIn("运行中断", settled["error"])
+        raw_disk = json.loads(log_file.read_text(encoding="utf-8"))["runs"][0]
+        self.assertEqual(raw_disk["status"], "failed")
+
+    def test_run_log_write_retry_and_tolerate_busy(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("wf_server", SERVER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        workdir = Path(self.tmpdir.name) / "retry"
+        workdir.mkdir()
+        data_file = workdir / "data.json"
+        data_file.write_text(json.dumps({
+            "prompts": [], "models": [], "members": [], "workflow": [],
+        }), encoding="utf-8")
+        store = module.Store(data_file)
+        store.runs.append({"runId": "run-retry", "status": "success", "events": []})
+
+        real_replace = module.os.replace
+        real_sleep = module.time.sleep
+        calls = {"n": 0}
+
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError(5, "拒绝访问")
+            return real_replace(src, dst)
+
+        module.os.replace = flaky_replace
+        module.time.sleep = lambda _seconds: None
         try:
-            status, logs = Client(port2).req("GET", "/api/log")
-            self.assertEqual(status, 200)
-            self.assertEqual(logs, {"node-1": expected["node-1"]})
+            store._write_runs()
         finally:
-            proc2.terminate()
-            proc2.wait(timeout=5)
-            for stream in (proc2.stdout, proc2.stderr):
-                if stream:
-                    stream.close()
+            module.os.replace = real_replace
+            module.time.sleep = real_sleep
+        self.assertEqual(calls["n"], 3)
+        log_file = workdir / "log.json"
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), {"runs": store.runs})
+        self.assertEqual(list(workdir.glob("*.tmp")), [])
+
+        # 写盘持续失败时 _save_runs 仅告警，不抛出异常中断运行
+        original_write = store._write_runs
+        store._write_runs = lambda: (_ for _ in ()).throw(PermissionError(5, "拒绝访问"))
+        try:
+            store._save_runs()
+        finally:
+            store._write_runs = original_write
 
     def test_workflow_run_and_logs(self):
         # 缺少输入提示词 / 无节点
@@ -839,34 +866,54 @@ class AppTest(unittest.TestCase):
         self.assertEqual(second_msgs[0], {"role": "system", "content": "你是编剧，负责台词。"})
         self.assertEqual(second_msgs[1], {"role": "user", "content": out1})
 
-        # 运行记录按节点 ID 写入 log.json，与 data.json 分离
+        # 运行记录按 runId 归档到 log.json，与 data.json 分离
         log_file = self.data_file.parent / "log.json"
-        expected_logs = {
-            "node-1": [{
-                "inputPrompt": "你是导演，负责统筹全局。\n\n请输出一份拍摄计划。\n\n请确保节奏紧凑。\n\n写一份拍摄计划",
-                "outputPrompt": out1,
-                "toolCalls": [],
-            }],
-            "node-2": [{
-                "inputPrompt": f"你是编剧，负责台词。\n\n{out1}",
-                "outputPrompt": out2,
-                "toolCalls": [],
-            }],
-        }
+        self.assertTrue(result["runId"].startswith("run-"))
         status, logs = self.c.req("GET", "/api/log")
         self.assertEqual(status, 200)
-        self.assertEqual(logs, expected_logs)
-        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), expected_logs)
+        runs = logs["runs"]
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertEqual(run["runId"], result["runId"])
+        self.assertEqual(run["status"], "success")
+        self.assertEqual(run["input"], "写一份拍摄计划")
+        self.assertEqual(run["output"], out2)
+        self.assertEqual(run["error"], "")
+        self.assertTrue(run["startedAt"])
+        self.assertTrue(run["endedAt"])
+        events = run["events"]
+        self.assertEqual([e["seq"] for e in events], [1, 2])
+        self.assertEqual([e["type"] for e in events], ["model_call", "model_call"])
+        first, second = events
+        self.assertEqual(first["nodeId"], "node-1")
+        self.assertEqual(first["memberId"], "导演")
+        self.assertEqual(first["model"], "deepseek-flash")
+        self.assertEqual(first["round"], 1)
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["output"], out1)
+        self.assertEqual(first["reasoning"], "")
+        self.assertEqual(first["input"], [
+            {"role": "system", "content": "你是导演，负责统筹全局。\n\n请输出一份拍摄计划。\n\n请确保节奏紧凑。"},
+            {"role": "user", "content": "写一份拍摄计划"},
+        ])
+        self.assertEqual(second["nodeId"], "node-2")
+        self.assertEqual(second["input"][1], {"role": "user", "content": out1})
+        self.assertGreaterEqual(first["latencyMs"], 0)
+        self.assertEqual(json.loads(log_file.read_text(encoding="utf-8")), logs)
         raw = json.loads(self.data_file.read_text(encoding="utf-8"))
         self.assertEqual(list(raw.keys()), list(FIELDS_ORDER))
 
-        # 再次运行追加记录，并按节点 taskMaxTokens 传递 max_tokens
+        # 再次运行追加新的 runId，并按节点 taskMaxTokens 传递 max_tokens
         status, _ = self.c.req("PUT", "/api/workflow/node-2", {"taskMaxTokens": 2048})
         self.assertEqual(status, 200)
-        status, result = self.c.req("POST", "/api/workflow/run", {"input": "第二个任务"})
+        status, result2 = self.c.req("POST", "/api/workflow/run", {"input": "第二个任务"})
         self.assertEqual(status, 200)
         self.assertEqual(self.mock_server.requests[-1]["max_tokens"], 2048)
-        self.assertEqual(len(self.c.req("GET", "/api/log")[1]["node-1"]), 2)
+        self.assertNotEqual(result2["runId"], result["runId"])
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(len(logs["runs"]), 2)
+        self.assertEqual(logs["runs"][-1]["runId"], result2["runId"])
+        self.assertEqual(logs["runs"][-1]["status"], "success")
 
         # 第三个节点：验证成环时拒绝运行（node-1 -> node-2 -> node-3 -> node-1）
         status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
@@ -907,19 +954,37 @@ class AppTest(unittest.TestCase):
         conn.close()
 
         events = [json.loads(line) for line in raw.splitlines() if line.strip()]
-        self.assertEqual([e["type"] for e in events], ["start", "node_start", "node_done", "done"])
+        self.assertEqual(
+            [e["type"] for e in events],
+            ["start", "node_start", "run_event", "node_done", "done"],
+        )
         self.assertEqual(events[0]["order"], ["node-1"])
+        self.assertTrue(events[0]["runId"].startswith("run-"))
+        self.assertTrue(events[0]["startedAt"])
+        self.assertEqual(events[0]["input"], "写个计划")
         self.assertEqual(events[1]["id"], "node-1")
-        self.assertEqual(events[2]["id"], "node-1")
-        self.assertTrue(events[3]["ok"])
         expected = "回复[你是导演。]:写个计划"
-        self.assertEqual(events[3]["output"], expected)
-        self.assertEqual(events[3]["steps"][0]["outputPrompt"], expected)
+        run_event = events[2]
+        self.assertEqual(run_event["runId"], events[0]["runId"])
+        self.assertEqual(run_event["event"]["type"], "model_call")
+        self.assertEqual(run_event["event"]["seq"], 1)
+        self.assertEqual(run_event["event"]["output"], expected)
+        self.assertEqual(events[3]["id"], "node-1")
+        self.assertTrue(events[4]["ok"])
+        self.assertEqual(events[4]["output"], expected)
+        self.assertEqual(events[4]["steps"][0]["outputPrompt"], expected)
+        self.assertTrue(events[4]["endedAt"])
 
-        # 运行记录与日志接口同步
+        # 运行记录按 runId 归档，流式事件携带 runId
+        self.assertEqual(events[4]["runId"], events[0]["runId"])
         status, logs = self.c.req("GET", "/api/log")
         self.assertEqual(status, 200)
-        self.assertEqual(logs["node-1"][-1]["outputPrompt"], expected)
+        run = logs["runs"][-1]
+        self.assertEqual(run["runId"], events[0]["runId"])
+        self.assertEqual(run["status"], "success")
+        self.assertEqual(run["output"], expected)
+        self.assertEqual(run["events"][-1]["type"], "model_call")
+        self.assertEqual(run["events"][-1]["output"], expected)
 
     def test_tools_loop_and_events(self):
         status, tools = self.c.req("GET", "/api/tools")
@@ -997,18 +1062,43 @@ class AppTest(unittest.TestCase):
         events = [json.loads(line) for line in raw.splitlines() if line.strip()]
         self.assertEqual(
             [e["type"] for e in events],
-            ["start", "node_start", "node_tool_call", "node_tool_result", "node_done", "done"],
+            [
+                "start", "node_start", "run_event", "node_tool_call",
+                "run_event", "node_tool_result", "run_event", "node_done", "done",
+            ],
         )
-        self.assertEqual(events[2]["name"], "calculator")
-        self.assertEqual(events[2]["arguments"], json.dumps({"expression": "(3+5)*2"}))
-        self.assertTrue(events[3]["ok"])
-        self.assertEqual(events[3]["result"], "16")
-        self.assertEqual(events[4]["toolCalls"][0]["name"], "calculator")
-        self.assertEqual(events[5]["steps"][0]["toolCalls"][0]["result"], "16")
+        self.assertEqual(
+            [e["event"]["type"] for e in events if e["type"] == "run_event"],
+            ["model_call", "tool_call", "model_call"],
+        )
+        tool_call_event = next(e for e in events if e["type"] == "node_tool_call")
+        self.assertEqual(tool_call_event["name"], "calculator")
+        self.assertEqual(tool_call_event["arguments"], json.dumps({"expression": "(3+5)*2"}))
+        tool_result_event = next(e for e in events if e["type"] == "node_tool_result")
+        self.assertTrue(tool_result_event["ok"])
+        self.assertEqual(tool_result_event["result"], "16")
+        node_done_event = next(e for e in events if e["type"] == "node_done")
+        done_event = events[-1]
+        self.assertEqual(node_done_event["toolCalls"][0]["name"], "calculator")
+        self.assertEqual(done_event["steps"][0]["toolCalls"][0]["result"], "16")
+        self.assertTrue(done_event["endedAt"])
 
-        # 日志带上工具调用 trace
+        # 运行记录按时间顺序写入模型调用与工具调用事件
         status, logs = self.c.req("GET", "/api/log")
-        self.assertEqual(logs["node-1"][0]["toolCalls"][0]["name"], "calculator")
+        run = logs["runs"][-1]
+        self.assertEqual(
+            [e["type"] for e in run["events"]],
+            ["model_call", "tool_call", "model_call"],
+        )
+        self.assertEqual([e["seq"] for e in run["events"]], [1, 2, 3])
+        tool_event = run["events"][1]
+        self.assertEqual(tool_event["nodeId"], "node-1")
+        self.assertEqual(tool_event["name"], "calculator")
+        self.assertEqual(tool_event["input"], json.dumps({"expression": "(3+5)*2"}))
+        self.assertEqual(tool_event["output"], "16")
+        self.assertTrue(tool_event["ok"])
+        self.assertEqual(tool_event["error"], "")
+        self.assertEqual(run["events"][2]["output"], "工具结果：16")
 
         # 模型幻觉调用未绑定工具：错误文本回喂模型，循环继续收敛
         status, _ = self.add_model("bad-tool", "sk-valid-key")
@@ -1095,6 +1185,47 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertIn("最大轮数", err["error"])
         self.assertEqual(len(self.mock_server.requests), 2)
+
+        # 失败的运行也会归档一条 failed 记录，保留已发生的模型与工具调用事件
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(logs["runs"]), 1)
+        failed = logs["runs"][0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("最大轮数", failed["error"])
+        self.assertEqual(failed["output"], "")
+        self.assertTrue(failed["endedAt"])
+        self.assertEqual(
+            [e["type"] for e in failed["events"]],
+            ["model_call", "tool_call", "model_call", "tool_call"],
+        )
+        tool_events = [e for e in failed["events"] if e["type"] == "tool_call"]
+        self.assertEqual(
+            [e["name"] for e in tool_events],
+            ["get_current_time", "get_current_time"],
+        )
+
+    def test_run_records_model_reasoning(self):
+        status, data = self.run_model_test("reasoner", "sk-valid-key")
+        self.assertEqual(status, 200)
+        status, _ = self.c.req("POST", "/api/models", {
+            "name": "reasoner", "key": "sk-valid-key", "testToken": data["testToken"],
+        })
+        self.assertEqual(status, 200)
+        _, s = self.add_prompt("你是思考者。")
+        pid = s["prompts"][0]["id"]
+        self.add_member("思考者", [pid], "reasoner")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "思考者"})
+        self.assertEqual(status, 200)
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "想一下"})
+        self.assertEqual(status, 200)
+        status, logs = self.c.req("GET", "/api/log")
+        run = logs["runs"][-1]
+        self.assertEqual(run["runId"], result["runId"])
+        event = run["events"][0]
+        self.assertEqual(event["type"], "model_call")
+        self.assertEqual(event["reasoning"], "这是模型的思考过程")
+        self.assertEqual(event["output"], "回复[你是思考者。]:想一下")
 
     def test_persistence_and_restart(self):
         self.add_model("deepseek-flash", "sk-1")
