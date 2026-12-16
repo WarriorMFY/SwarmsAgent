@@ -7,10 +7,12 @@ let selectedNodeId = null;
 let nodePageId = null;
 let activeModal = null;
 const revealedKeys = new Set();
+let availableTools = [];
 const run = {
   state: 'idle', // idle | awaiting_input | running | done | error
   activeNodeId: null,
   nodeStatus: {},
+  toolEvents: {},
   order: [],
   doneCount: 0,
   total: 0,
@@ -113,6 +115,45 @@ function shortId(id) {
 function promptContent(id) {
   const found = state.prompts.find((p) => p.id === id);
   return found ? found.content : '';
+}
+
+function toolOptionsHTML(selected) {
+  const chosen = Array.isArray(selected) ? selected : [];
+  if (!availableTools.length) return '<div class="field-hint">暂无可用工具</div>';
+  return `<div class="tool-options">${availableTools.map((tool) => `
+    <label class="tool-option" title="${esc(tool.description || '')}">
+      <input type="checkbox" name="toolNames" value="${esc(tool.name)}" ${chosen.includes(tool.name) ? 'checked' : ''}>
+      <span class="tool-option-body">
+        <span class="tool-option-name">${esc(tool.name)}</span>
+        <span class="tool-option-desc">${esc(tool.description || '')}</span>
+      </span>
+    </label>`).join('')}</div>`;
+}
+
+function toolTraceHTML(toolCalls) {
+  if (!Array.isArray(toolCalls) || !toolCalls.length) return '';
+  return `
+    <div class="run-block">
+      <span class="field-label">工具调用 TOOL CALLS · ${String(toolCalls.length).padStart(2, '0')}</span>
+      <div class="tool-trace-list">${toolCalls.map((call) => `
+        <div class="tool-trace-item${call.ok === false ? ' is-error' : ''}">
+          <div class="tool-trace-head">
+            <span class="tool-trace-name">${esc(call.name || '')}</span>
+            <span class="tool-trace-meta">ROUND ${esc(call.round ?? 1)} · ${Number(call.latencyMs || 0)} ms${call.ok === false ? ' · FAILED' : ''}</span>
+          </div>
+          <div class="tool-trace-row"><span class="tool-trace-tag">ARGS</span><code>${esc(call.arguments || '')}</code></div>
+          <div class="tool-trace-row"><span class="tool-trace-tag">RESULT</span><code>${esc(call.result || '')}</code></div>
+        </div>`).join('')}</div>
+    </div>`;
+}
+
+async function loadTools() {
+  try {
+    const data = await api('GET', '/api/tools');
+    availableTools = Array.isArray(data) ? data : [];
+  } catch {
+    availableTools = [];
+  }
 }
 
 async function refreshLogs() {
@@ -375,7 +416,10 @@ function modelsHTML() {
             <div class="card-kicker">MODEL</div>
             <h3 class="card-title serif">${esc(model.name)}</h3>
           </div>
-          <span class="ref-pill">${refs} 位成员引用</span>
+          <div class="card-pills">
+            <span class="ref-pill">${refs} 位成员引用</span>
+            <span class="ref-pill ${model.supportsFunctionCall ? '' : 'subtle'}" title="由连通测试自动探测并保存到模型配置">${model.supportsFunctionCall ? '支持工具调用' : '不支持工具调用'}</span>
+          </div>
         </div>
         <div class="key-row">
           <span class="field-tag">API KEY</span>
@@ -425,6 +469,7 @@ function openModelModal(existing) {
           <div class="test-dialog">
             <div class="test-line"><span class="test-role">USER</span><span class="test-text">请只回复两个字：通过</span></div>
             <div class="test-line test-line-reply" id="test-reply-line" hidden><span class="test-role">MODEL</span><span class="test-text" id="test-reply"></span></div>
+            <div class="test-line test-line-fc" id="test-fc-line" hidden><span class="test-role">TOOLS</span><span class="test-text" id="test-fc"></span></div>
           </div>
           <button type="button" class="btn btn-ghost btn-block" id="btn-test">进行对话-回复</button>
           <span class="field-hint" id="test-hint">${isEdit ? '修改模型名称或密钥后，需重新通过连通测试才能保存。' : '只有「进行对话-回复」测试通过后，才能添加模型配置。'}</span>
@@ -440,6 +485,8 @@ function openModelModal(existing) {
   const statusEl = overlay.querySelector('#test-status');
   const replyLine = overlay.querySelector('#test-reply-line');
   const replyEl = overlay.querySelector('#test-reply');
+  const fcLine = overlay.querySelector('#test-fc-line');
+  const fcEl = overlay.querySelector('#test-fc');
   const testBtn = overlay.querySelector('#btn-test');
   const submitBtn = overlay.querySelector('#model-submit');
   const hintEl = overlay.querySelector('#test-hint');
@@ -465,6 +512,8 @@ function openModelModal(existing) {
     testedSig = null;
     replyLine.hidden = true;
     replyEl.textContent = '';
+    fcLine.hidden = true;
+    fcEl.textContent = '';
     box.dataset.state = 'idle';
     statusEl.textContent = statusText || '未测试';
     hintEl.textContent = defaultHint;
@@ -496,6 +545,8 @@ function openModelModal(existing) {
     testToken = null;
     testedSig = null;
     replyLine.hidden = true;
+    fcLine.hidden = true;
+    fcEl.textContent = '';
     box.dataset.state = 'testing';
     statusEl.textContent = '测试中…';
     hintEl.textContent = '正在向模型发送对话并等待回复…';
@@ -518,6 +569,10 @@ function openModelModal(existing) {
       statusEl.textContent = `测试通过 · ${data.latencyMs} ms`;
       replyLine.hidden = false;
       replyEl.textContent = data.reply;
+      fcLine.hidden = false;
+      fcEl.textContent = data.supportsFunctionCall
+        ? '支持 function calling（已记录到模型配置）'
+        : '不支持 function calling';
       hintEl.textContent = isEdit
         ? '连通测试已通过，现在可以保存修改。'
         : '连通测试已通过，现在可以添加模型配置。';
@@ -556,6 +611,9 @@ function openModelModal(existing) {
         toast('请先完成「进行对话-回复」连通测试并通过', 'error');
         return;
       }
+      payload.testToken = testToken;
+    } else if (testToken) {
+      // 配置未变但重新测试过：携带令牌刷新 function calling 能力标记
       payload.testToken = testToken;
     }
     submitBtn.disabled = true;
@@ -798,7 +856,11 @@ function runHUDHTML() {
     status = '待输入 · 等待用户输入';
   } else if (run.state === 'running') {
     const current = state.workflow.find((n) => n.id === run.activeNodeId);
-    status = current ? `运行中 · ${current.id} ${current.memberId}` : '运行中…';
+    const events = current && Array.isArray(run.toolEvents[current.id]) ? run.toolEvents[current.id] : [];
+    const lastTool = events[events.length - 1];
+    status = current
+      ? `运行中 · ${current.id} ${current.memberId}${lastTool ? ` · 工具 ${lastTool.name}` : ''}`
+      : '运行中…';
     pct = run.total ? Math.round((run.doneCount / run.total) * 100) : 0;
   } else if (run.state === 'done') {
     status = '运行完毕';
@@ -1132,6 +1194,8 @@ function nodePageHTML(node) {
   const outbound = state.workflow.filter((n) => n.from === node.id).map((n) => n.id);
   const runs = Array.isArray(state.logs[node.id]) ? state.logs[node.id] : [];
   const budget = Number.isInteger(node.taskMaxTokens) && node.taskMaxTokens > 0 ? node.taskMaxTokens : 1024;
+  const toolRounds = Number.isInteger(node.toolMaxRounds) && node.toolMaxRounds > 0 ? node.toolMaxRounds : 8;
+  const selectedTools = Array.isArray(node.toolNames) ? node.toolNames : [];
   const memberOptions = state.members.map((m) =>
     `<option value="${esc(m.role)}" ${m.role === node.memberId ? 'selected' : ''}>${esc(m.role)}</option>`
   ).join('');
@@ -1158,6 +1222,7 @@ function nodePageHTML(node) {
             <span class="field-label">输出提示词 OUTPUT</span>
             <div class="run-text run-output">${esc(run.outputPrompt || '')}</div>
           </div>
+          ${toolTraceHTML(run.toolCalls)}
         </article>`).join('')}</div>`
     : `<div class="empty empty-sm">
         <div class="empty-diamond"></div>
@@ -1171,7 +1236,7 @@ function nodePageHTML(node) {
           <div>
             <div class="section-label">NODE <span class="count">${esc(node.id)}</span></div>
             <h2 class="panel-title serif">${esc(node.memberId)}</h2>
-            <div class="node-page-model">模型 ${esc(member ? member.modelId : '成员已不存在')} · 预算 ${esc(budget)} tokens</div>
+            <div class="node-page-model">模型 ${esc(member ? member.modelId : '成员已不存在')} · 预算 ${esc(budget)} tokens · 工具 ${selectedTools.length} 个</div>
           </div>
         </div>
         <form id="node-config-form" class="form-stack" data-id="${esc(node.id)}" autocomplete="off">
@@ -1194,9 +1259,18 @@ function nodePageHTML(node) {
               <span class="field-label">任务最大token预算 MAX TOKENS</span>
               <input class="input" name="taskMaxTokens" type="number" min="1" step="1" required value="${esc(budget)}">
             </label>
+            <label class="field node-budget-field">
+              <span class="field-label">工具最大轮数 TOOL ROUNDS</span>
+              <input class="input" name="toolMaxRounds" type="number" min="1" step="1" required value="${esc(toolRounds)}">
+            </label>
             <div class="node-config-actions">
               <button type="submit" class="btn btn-gold btn-sm">保存节点配置</button>
             </div>
+          </div>
+          <div class="node-tools-block">
+            <span class="field-label">工具 TOOLS</span>
+            ${toolOptionsHTML(selectedTools)}
+            <span class="field-hint">工具由服务端注册表提供；节点绑定工具后运行时进入对话-工具循环，直到模型给出最终回复。</span>
           </div>
         </form>
         <div class="node-prompt-block">
@@ -1279,6 +1353,14 @@ function openNodeModal() {
           <input class="input" name="taskMaxTokens" type="number" min="1" step="1" required value="1024">
         </label>
         <label class="field">
+          <span class="field-label">工具最大轮数 TOOL ROUNDS</span>
+          <input class="input" name="toolMaxRounds" type="number" min="1" step="1" required value="8">
+        </label>
+        <div class="node-tools-block">
+          <span class="field-label">工具 TOOLS</span>
+          ${toolOptionsHTML([])}
+        </div>
+        <label class="field">
           <span class="field-label">添加任务提示词 ADD PROMPT</span>
           <textarea class="input compact" name="nodePromptContent" rows="3"
                     placeholder="可选：输入任务提示词..."></textarea>
@@ -1298,11 +1380,19 @@ function openNodeModal() {
       toast('任务最大token预算必须是正整数', 'error');
       return;
     }
+    const roundsRaw = form.elements.toolMaxRounds.value.trim();
+    const rounds = Number(roundsRaw);
+    if (!roundsRaw || !Number.isInteger(rounds) || rounds <= 0) {
+      toast('工具最大轮数必须是正整数', 'error');
+      return;
+    }
     const payload = {
       memberId: form.elements.memberId.value,
       from: form.elements.from.value,
       to: form.elements.to.value,
       taskMaxTokens: budget,
+      toolMaxRounds: rounds,
+      toolNames: Array.from(form.querySelectorAll('input[name="toolNames"]:checked')).map((el) => el.value),
       nodePromptContent: form.elements.nodePromptContent.value,
     };
     const submitBtn = form.querySelector('button[type="submit"]');
@@ -1339,6 +1429,7 @@ function resetRunState() {
   run.state = 'idle';
   run.activeNodeId = null;
   run.nodeStatus = {};
+  run.toolEvents = {};
   run.order = [];
   run.doneCount = 0;
   run.total = 0;
@@ -1356,9 +1447,7 @@ function startRunFlow() {
   run.state = 'awaiting_input';
   selectedNodeId = USER_INPUT;
   render();
-  if (!workflowEdges().some((edge) => edge.from === USER_INPUT)) {
-    openUserInputModal();
-  }
+  openUserInputModal();
 }
 
 function openUserInputModal() {
@@ -1408,6 +1497,40 @@ function handleRunEvent(event) {
       if (event.total) run.total = Number(event.total);
       render();
       break;
+    case 'node_tool_call':
+      if (event.id) {
+        if (!Array.isArray(run.toolEvents[event.id])) run.toolEvents[event.id] = [];
+        run.toolEvents[event.id].push({
+          round: event.round,
+          callId: event.callId,
+          name: event.name,
+          arguments: event.arguments || '',
+          result: '',
+          ok: null,
+          latencyMs: 0,
+        });
+        render();
+      }
+      break;
+    case 'node_tool_result':
+      if (event.id) {
+        if (!Array.isArray(run.toolEvents[event.id])) run.toolEvents[event.id] = [];
+        const list = run.toolEvents[event.id];
+        let entry = list.find((item) => item.callId && item.callId === event.callId);
+        if (!entry) {
+          entry = {
+            round: event.round, callId: event.callId, name: event.name,
+            arguments: '', result: '', ok: null, latencyMs: 0,
+          };
+          list.push(entry);
+        }
+        entry.result = event.result || '';
+        entry.ok = event.ok !== false;
+        entry.error = event.error || '';
+        entry.latencyMs = Number(event.latencyMs || 0);
+        render();
+      }
+      break;
     case 'node_done':
       run.nodeStatus[event.id] = 'done';
       if (event.index) run.doneCount = Number(event.index);
@@ -1448,6 +1571,7 @@ async function runWorkflowStream(input) {
   run.state = 'running';
   run.activeNodeId = null;
   run.nodeStatus = {};
+  run.toolEvents = {};
   run.order = [];
   run.doneCount = 0;
   run.total = state.workflow.length;
@@ -1534,6 +1658,7 @@ function showRunResult(result) {
             <span class="field-label">输出提示词 OUTPUT</span>
             <div class="run-text run-output">${esc(step.outputPrompt || '')}</div>
           </div>
+          ${toolTraceHTML(step.toolCalls)}
         </article>`).join('')}</div>`
     : '<div class="field-hint">该工作流未产生节点输出。</div>';
   showModal({
@@ -1569,12 +1694,20 @@ document.addEventListener('submit', async (e) => {
     toast('任务最大token预算必须是正整数', 'error');
     return;
   }
+  const roundsRaw = form.elements.toolMaxRounds.value.trim();
+  const rounds = Number(roundsRaw);
+  if (!roundsRaw || !Number.isInteger(rounds) || rounds <= 0) {
+    toast('工具最大轮数必须是正整数', 'error');
+    return;
+  }
   const id = form.dataset.id;
   const payload = {
     memberId: form.elements.memberId.value,
     from: form.elements.from.value,
     to: form.elements.to.value,
     taskMaxTokens: budget,
+    toolMaxRounds: rounds,
+    toolNames: Array.from(form.querySelectorAll('input[name="toolNames"]:checked')).map((el) => el.value),
   };
   const submitBtn = form.querySelector('button[type="submit"]');
   if (submitBtn) submitBtn.disabled = true;
@@ -1715,7 +1848,7 @@ async function init() {
   try {
     const data = await api('GET', '/api/state');
     applyState(data);
-    await refreshLogs();
+    await Promise.all([refreshLogs(), loadTools()]);
     render();
   } catch (err) {
     toast(err.message, 'error');

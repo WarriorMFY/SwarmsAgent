@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -24,6 +25,10 @@ BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 DEFAULT_DATA_FILE = BASE_DIR / "data.json"
 
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+import tools as tool_registry  # noqa: E402
+
 MODEL_TEST_URL = os.environ.get(
     "WF_MODEL_TEST_URL", "https://api.deepseek.com/chat/completions"
 )
@@ -32,7 +37,23 @@ MODEL_TEST_TIMEOUT = float(os.environ.get("WF_MODEL_TEST_TIMEOUT", "30"))
 MODEL_RUN_TIMEOUT = float(os.environ.get("WF_MODEL_RUN_TIMEOUT", "120"))
 MODEL_RUN_MAX_TOKENS = int(os.environ.get("WF_MODEL_RUN_MAX_TOKENS", "8192"))
 DEFAULT_TASK_MAX_TOKENS = 1024
+DEFAULT_TOOL_MAX_ROUNDS = 8
 TEST_TOKEN_TTL = 600
+
+PROBE_TOOL_NAME = "function_call_probe"
+PROBE_TOOL_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": PROBE_TOOL_NAME,
+        "description": "连通性探测工具：用于确认模型是否支持 function calling，无副作用。",
+        "parameters": {
+            "type": "object",
+            "properties": {"echo": {"type": "string", "description": "任意短字符串"}},
+            "additionalProperties": False,
+        },
+    },
+}
+PROBE_PROMPT = "这是一次工具调用能力探测，请立即调用 function_call_probe 工具，参数 echo 传 \"ok\"。"
 
 FIELDS = ("prompts", "models", "members", "workflow")
 
@@ -100,6 +121,34 @@ def _normalize_node_budget(items: list) -> bool:
     return changed
 
 
+def _normalize_node_tools(items: list) -> bool:
+    """为缺少工具字段的节点写入默认值：toolNames=[]，toolMaxRounds=8。"""
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if not isinstance(item.get("toolNames"), list):
+            item["toolNames"] = []
+            changed = True
+        rounds = item.get("toolMaxRounds")
+        if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds <= 0:
+            item["toolMaxRounds"] = DEFAULT_TOOL_MAX_ROUNDS
+            changed = True
+    return changed
+
+
+def _normalize_models(items: list) -> bool:
+    """为缺少 function calling 能力标记的模型补默认值 False。"""
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if not isinstance(item.get("supportsFunctionCall"), bool):
+            item["supportsFunctionCall"] = False
+            changed = True
+    return changed
+
+
 def credential_fingerprint(name: str, key: str) -> str:
     return hashlib.sha256(f"{name}\0{key}".encode("utf-8")).hexdigest()
 
@@ -114,8 +163,10 @@ def _chat(
     temperature: float = 0.0,
     timeout_label: str = "连通测试",
     empty_reply_message: str = "模型未返回有效回复，连通测试未通过",
+    tools: list | None = None,
+    tool_choice=None,
 ) -> dict:
-    """向模型发送一次真实对话请求，返回回复内容；失败抛出 ApiError。"""
+    """向模型发送一次真实对话请求，返回回复内容与 tool_calls；失败抛出 ApiError。"""
     payload = {
         "model": model_name,
         "messages": messages,
@@ -123,6 +174,10 @@ def _chat(
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if tools:
+        payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
     request = urllib.request.Request(
         MODEL_TEST_URL,
         data=json.dumps(payload).encode("utf-8"),
@@ -163,11 +218,16 @@ def _chat(
         data = json.loads(raw)
         choice = data["choices"][0]
         message = choice["message"]
-        reply = str(message.get("content") or "").strip()
+        raw_content = message.get("content")
+        content = "" if raw_content is None else str(raw_content)
+        reply = content.strip()
+        tool_calls = message.get("tool_calls") or []
+        if not isinstance(tool_calls, list):
+            tool_calls = []
         finish_reason = choice.get("finish_reason")
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise ApiError(502, "模型服务返回格式异常，无法解析回复")
-    if not reply:
+    if not reply and not tool_calls:
         if finish_reason == "length":
             raise ApiError(
                 502,
@@ -177,6 +237,9 @@ def _chat(
         raise ApiError(502, empty_reply_message)
     return {
         "reply": reply,
+        "content": content,
+        "message": message,
+        "toolCalls": tool_calls,
         "latencyMs": latency_ms,
         "model": data.get("model") or model_name,
         "finishReason": finish_reason,
@@ -194,8 +257,14 @@ def chat_completion(model_name: str, api_key: str) -> dict:
     )
 
 
-def chat_run(model_name: str, api_key: str, messages: list, max_tokens: int = MODEL_RUN_MAX_TOKENS) -> dict:
-    """工作流节点执行：发送对话消息并返回模型回复。"""
+def chat_run(
+    model_name: str,
+    api_key: str,
+    messages: list,
+    max_tokens: int = MODEL_RUN_MAX_TOKENS,
+    tools: list | None = None,
+) -> dict:
+    """工作流节点执行：发送对话消息并返回模型回复（可带工具定义）。"""
     return _chat(
         model_name,
         api_key,
@@ -205,7 +274,31 @@ def chat_run(model_name: str, api_key: str, messages: list, max_tokens: int = MO
         temperature=0.7,
         timeout_label="模型请求",
         empty_reply_message="模型未返回有效回复",
+        tools=tools,
     )
+
+
+def probe_function_calling(model_name: str, api_key: str) -> bool:
+    """探测模型是否支持 function calling：请求失败或未返回探测工具调用均判定为不支持。"""
+    try:
+        result = _chat(
+            model_name,
+            api_key,
+            [{"role": "user", "content": PROBE_PROMPT}],
+            timeout=MODEL_TEST_TIMEOUT,
+            max_tokens=1024,
+            temperature=0.0,
+            timeout_label="工具调用探测",
+            tools=[PROBE_TOOL_DEFINITION],
+            tool_choice={"type": "function", "function": {"name": PROBE_TOOL_NAME}},
+        )
+    except ApiError:
+        return False
+    for call in result["toolCalls"]:
+        fn = call.get("function") if isinstance(call, dict) else None
+        if isinstance(fn, dict) and fn.get("name") == PROBE_TOOL_NAME:
+            return True
+    return False
 
 
 def _provider_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -258,13 +351,14 @@ class Store:
         for token in [t for t, info in self._test_tokens.items() if info["expires"] < now]:
             self._test_tokens.pop(token, None)
 
-    def issue_test_token(self, name: str, key: str) -> str:
+    def issue_test_token(self, name: str, key: str, supports_function_call: bool = False) -> str:
         with self.lock:
             self._prune_tokens()
             token = secrets.token_urlsafe(24)
             self._test_tokens[token] = {
                 "fingerprint": credential_fingerprint(name, key),
                 "expires": time.time() + TEST_TOKEN_TTL,
+                "supportsFunctionCall": bool(supports_function_call),
             }
             return token
 
@@ -280,12 +374,14 @@ class Store:
         name = clean_text(payload.get("name"), "模型名称")
         key = clean_text(payload.get("key"), "API 密钥")
         result = chat_completion(name, key)
-        token = self.issue_test_token(name, key)
+        supports_function_call = probe_function_calling(name, key)
+        token = self.issue_test_token(name, key, supports_function_call)
         return {
             "ok": True,
             "prompt": MODEL_TEST_PROMPT,
             "reply": result["reply"],
             "latencyMs": result["latencyMs"],
+            "supportsFunctionCall": supports_function_call,
             "testToken": token,
         }
 
@@ -316,6 +412,10 @@ class Store:
         if _normalize_node_prompts(data["workflow"]):
             changed = True
         if _normalize_node_budget(data["workflow"]):
+            changed = True
+        if _normalize_node_tools(data["workflow"]):
+            changed = True
+        if _normalize_models(data["models"]):
             changed = True
         if changed:
             self._write(data)
@@ -464,10 +564,31 @@ class Store:
             raw_budget = int(raw_budget.strip())
         if not isinstance(raw_budget, int) or isinstance(raw_budget, bool) or raw_budget <= 0:
             raise ApiError(400, "任务最大token预算必须是正整数")
+        raw_tools = payload.get("toolNames")
+        if raw_tools is None:
+            raw_tools = existing.get("toolNames", []) if existing else []
+        if not isinstance(raw_tools, list):
+            raise ApiError(400, "toolNames 必须是工具名称列表")
+        available_tools = set(tool_registry.tool_names())
+        tool_names: list[str] = []
+        for tname in raw_tools:
+            if not isinstance(tname, str) or tname not in available_tools:
+                raise ApiError(400, f"节点引用的工具「{tname}」不存在")
+            if tname not in tool_names:
+                tool_names.append(tname)
+        raw_rounds = payload.get("toolMaxRounds")
+        if raw_rounds is None:
+            raw_rounds = existing.get("toolMaxRounds", DEFAULT_TOOL_MAX_ROUNDS) if existing else DEFAULT_TOOL_MAX_ROUNDS
+        if isinstance(raw_rounds, str) and raw_rounds.strip().isdigit():
+            raw_rounds = int(raw_rounds.strip())
+        if not isinstance(raw_rounds, int) or isinstance(raw_rounds, bool) or raw_rounds <= 0:
+            raise ApiError(400, "工具最大调用轮数必须是正整数")
         return {
             "memberId": member_id,
             "nodePromptIds": node_prompt_ids,
             "taskMaxTokens": raw_budget,
+            "toolNames": tool_names,
+            "toolMaxRounds": raw_rounds,
             "from": from_id,
             "to": to_id,
         }
@@ -492,7 +613,12 @@ class Store:
             if self._find_model(name) is not None:
                 raise ApiError(409, f"模型「{name}」已存在")
             token = self._verify_test_token(payload.get("testToken"), name, key)
-            self.data["models"].append({"name": name, "key": key})
+            supports = bool(self._test_tokens[token].get("supportsFunctionCall", False))
+            self.data["models"].append({
+                "name": name,
+                "key": key,
+                "supportsFunctionCall": supports,
+            })
             result = self._commit()
             self._test_tokens.pop(token, None)
             return result
@@ -511,13 +637,24 @@ class Store:
                 if self._find_model(new_name) is not None:
                     raise ApiError(409, f"模型「{new_name}」已存在")
             token = None
-            if new_name != old_name or new_key != model.get("key", ""):
+            supports = None
+            credentials_changed = new_name != old_name or new_key != model.get("key", "")
+            if credentials_changed:
                 token = self._verify_test_token(payload.get("testToken"), new_name, new_key)
+                supports = bool(self._test_tokens[token].get("supportsFunctionCall", False))
                 for member in self.data["members"]:
                     if member.get("modelId") == old_name:
                         member["modelId"] = new_name
+            elif payload.get("testToken") is not None:
+                # 名称与密钥未变时，允许凭新测试令牌刷新 function calling 能力标记
+                token = self._verify_test_token(payload.get("testToken"), new_name, new_key)
+                supports = bool(self._test_tokens[token].get("supportsFunctionCall", False))
             model["name"] = new_name
             model["key"] = new_key
+            if supports is not None:
+                model["supportsFunctionCall"] = supports
+            elif not isinstance(model.get("supportsFunctionCall"), bool):
+                model["supportsFunctionCall"] = False
             result = self._commit()
             if token:
                 self._test_tokens.pop(token, None)
@@ -760,6 +897,7 @@ class Store:
             member_map = {m.get("role"): m for m in self.data["members"]}
             model_map = {m.get("name"): m for m in self.data["models"]}
             plan = []
+            available_tools = set(tool_registry.tool_names())
             for nid in order:
                 node = node_map[nid]
                 role = node.get("memberId")
@@ -773,6 +911,17 @@ class Store:
                 api_key = model.get("key") or ""
                 if not api_key:
                     raise ApiError(400, f"模型「{model_name}」缺少 API 密钥")
+                node_tool_names = node.get("toolNames") or []
+                for tname in node_tool_names:
+                    if not isinstance(tname, str) or tname not in available_tools:
+                        raise ApiError(400, f"节点 {nid} 引用的工具「{tname}」不存在")
+                tools_payload = tool_registry.openai_tools(node_tool_names) if node_tool_names else []
+                if tools_payload and not model.get("supportsFunctionCall"):
+                    raise ApiError(
+                        400,
+                        f"节点 {nid} 绑定了工具，但模型「{model_name}」不支持 function calling，"
+                        "请在模型配置中重新测试该模型以确认能力",
+                    )
                 system_parts = []
                 for pid in member.get("rolePrompts", []):
                     content = prompt_map.get(pid, "").strip()
@@ -788,6 +937,8 @@ class Store:
                     "model": model_name,
                     "apiKey": api_key,
                     "maxTokens": node.get("taskMaxTokens", DEFAULT_TASK_MAX_TOKENS),
+                    "tools": tools_payload,
+                    "toolMaxRounds": node.get("toolMaxRounds", DEFAULT_TOOL_MAX_ROUNDS),
                     "system": "\n\n".join(system_parts),
                     "sources": [src for src in incoming.get(nid, []) if src in node_map],
                 })
@@ -811,8 +962,11 @@ class Store:
                     "type": "node_start", "id": nid, "memberId": item["role"],
                     "index": index, "total": total,
                 })
+            tool_trace: list[dict] = []
             try:
-                result = chat_run(item["model"], item["apiKey"], messages, max_tokens=item["maxTokens"])
+                reply, latency_ms = self._run_node_loop(
+                    item, messages, nid, index, total, tool_trace, on_event
+                )
             except ApiError as exc:
                 if on_event:
                     on_event({
@@ -820,7 +974,6 @@ class Store:
                         "index": index, "total": total, "error": exc.message,
                     })
                 raise ApiError(exc.status, f"节点 {nid} 运行失败：{exc.message}")
-            reply = result["reply"]
             outputs[nid] = reply
             with self.lock:
                 if self._find_node(nid) is None:
@@ -828,6 +981,7 @@ class Store:
                 self.logs.setdefault(nid, []).append({
                     "inputPrompt": input_prompt,
                     "outputPrompt": reply,
+                    "toolCalls": tool_trace,
                 })
                 self._write_logs(self.logs)
             step = {
@@ -835,14 +989,16 @@ class Store:
                 "memberId": item["role"],
                 "inputPrompt": input_prompt,
                 "outputPrompt": reply,
-                "latencyMs": result["latencyMs"],
+                "latencyMs": latency_ms,
+                "toolCalls": tool_trace,
             }
             steps.append(step)
             if on_event:
                 on_event({
                     "type": "node_done", "id": nid, "memberId": item["role"],
                     "index": index, "total": total,
-                    "outputPrompt": reply, "latencyMs": result["latencyMs"],
+                    "outputPrompt": reply, "latencyMs": latency_ms,
+                    "toolCalls": tool_trace,
                 })
 
         leaves = [nid for nid in order if node_map[nid].get("to") == SHOW_USER]
@@ -850,6 +1006,86 @@ class Store:
             leaves = [nid for nid in order if nid in outputs]
         final_output = "\n\n".join(outputs[nid] for nid in leaves if nid in outputs)
         return {"ok": True, "output": final_output, "steps": steps}
+
+    def _run_node_loop(self, item: dict, messages: list, nid: str, index: int, total: int, tool_trace: list, on_event=None) -> tuple[str, int]:
+        """节点内 agent 循环：无工具时单次调用；绑定工具时执行 tool_calls 直到模型给出最终回复。"""
+        tools = item.get("tools") or []
+        started = time.monotonic()
+        if not tools:
+            result = chat_run(item["model"], item["apiKey"], messages, max_tokens=item["maxTokens"])
+            return result["reply"], result["latencyMs"]
+
+        allowed = {t["function"]["name"] for t in tools}
+        max_rounds = item.get("toolMaxRounds", DEFAULT_TOOL_MAX_ROUNDS)
+        for round_index in range(1, max_rounds + 1):
+            result = chat_run(
+                item["model"], item["apiKey"], messages,
+                max_tokens=item["maxTokens"], tools=tools,
+            )
+            tool_calls = result["toolCalls"]
+            if not tool_calls:
+                reply = result["reply"]
+                if not reply:
+                    raise ApiError(502, "模型未返回有效回复")
+                return reply, int((time.monotonic() - started) * 1000)
+            messages.append({
+                "role": "assistant",
+                "content": result["content"] or None,
+                "tool_calls": tool_calls,
+            })
+            for call in tool_calls:
+                call = call if isinstance(call, dict) else {}
+                call_id = str(call.get("id") or f"call-{round_index}-{len(tool_trace) + 1}")
+                fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = str(fn.get("name") or "")
+                arguments = fn.get("arguments")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
+                if on_event:
+                    on_event({
+                        "type": "node_tool_call", "id": nid, "memberId": item["role"],
+                        "index": index, "total": total, "round": round_index,
+                        "callId": call_id, "name": name, "arguments": arguments,
+                    })
+                tool_started = time.monotonic()
+                ok = True
+                error = ""
+                if name not in allowed:
+                    ok = False
+                    error = f"工具「{name}」未绑定到当前节点"
+                    output = error
+                else:
+                    try:
+                        output = tool_registry.execute(name, arguments)
+                    except tool_registry.ToolError as exc:
+                        ok = False
+                        error = str(exc)
+                        output = f"工具执行失败：{error}"
+                tool_latency = int((time.monotonic() - tool_started) * 1000)
+                messages.append({"role": "tool", "tool_call_id": call_id, "content": output})
+                entry = {
+                    "round": round_index,
+                    "callId": call_id,
+                    "name": name,
+                    "arguments": arguments,
+                    "result": output,
+                    "ok": ok,
+                    "latencyMs": tool_latency,
+                }
+                if error:
+                    entry["error"] = error
+                tool_trace.append(entry)
+                if on_event:
+                    event = {
+                        "type": "node_tool_result", "id": nid, "memberId": item["role"],
+                        "index": index, "total": total, "round": round_index,
+                        "callId": call_id, "name": name, "ok": ok,
+                        "result": output, "latencyMs": tool_latency,
+                    }
+                    if error:
+                        event["error"] = error
+                    on_event(event)
+        raise ApiError(502, f"工具调用超过最大轮数（{max_rounds} 轮），已终止")
 
     # ---------- node logs ----------
     def append_log(self, nid: str, payload: dict) -> dict:
@@ -1004,6 +1240,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == "/api/log":
                     self._send_json(200, self.store.logs_snapshot())
+                    return
+                if path == "/api/tools":
+                    self._send_json(200, tool_registry.describe_tools())
                     return
                 raise ApiError(404, "接口不存在")
             if not path.startswith("/api/"):

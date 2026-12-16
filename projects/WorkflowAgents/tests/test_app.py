@@ -60,6 +60,50 @@ class MockLLMHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        tools = payload.get("tools")
+        if tools:
+            if str(model).startswith("no-fc"):
+                return reply(400, {"error": {"message": "This model does not support tools"}})
+            tool_messages = [
+                m for m in (messages if isinstance(messages, list) else [])
+                if isinstance(m, dict) and m.get("role") == "tool"
+            ]
+            if tool_messages and model != "loop-forever":
+                last_tool = str(tool_messages[-1].get("content") or "")
+                return reply(200, {
+                    "model": model,
+                    "choices": [{
+                        "message": {"role": "assistant", "content": f"工具结果：{last_tool}"},
+                        "finish_reason": "stop",
+                    }],
+                })
+            fn_name = tools[0]["function"]["name"]
+            if model == "bad-tool" and fn_name != "function_call_probe":
+                fn_name = "unregistered_tool"
+            if fn_name == "ReadFile":
+                read_path = "../outside.txt" if model == "read-outside" else "sample.txt"
+                arguments = json.dumps({"path": read_path})
+            elif fn_name == "calculator":
+                arguments = json.dumps({"expression": "(3+5)*2"})
+            elif fn_name == "count_text":
+                arguments = json.dumps({"text": "hello world"})
+            else:
+                arguments = "{}"
+            return reply(200, {
+                "model": model,
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_mock_1",
+                            "type": "function",
+                            "function": {"name": fn_name, "arguments": arguments},
+                        }],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+            })
         reply_text = "通过" if last_user == "请只回复两个字：通过" or not last_user else (
             "回复[" + " / ".join(
                 str(m.get("content") or "") for m in messages
@@ -125,6 +169,7 @@ class AppTest(unittest.TestCase):
         env["WF_MODEL_TEST_URL"] = f"http://127.0.0.1:{self.mock_port}/chat/completions"
         env["WF_MODEL_TEST_TIMEOUT"] = "5"
         env["WF_MODEL_RUN_TIMEOUT"] = "5"
+        env["WF_READ_FILE_ROOT"] = str(Path(data_file).resolve().parent)
         proc = subprocess.Popen(
             [sys.executable, str(SERVER), "--port", str(port), "--data", str(data_file)],
             stdout=subprocess.PIPE,
@@ -241,6 +286,7 @@ class AppTest(unittest.TestCase):
         self.assertEqual(result["reply"], "通过")
         self.assertEqual(result["prompt"], "请只回复两个字：通过")
         self.assertIsInstance(result["latencyMs"], int)
+        self.assertTrue(result["supportsFunctionCall"])
         token = result["testToken"]
         self.assertTrue(token)
 
@@ -271,7 +317,9 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 400)
         status, state = self.add_model("deepseek-flash", "sk-abcdef123456")
         self.assertEqual(status, 200)
-        self.assertEqual(state["models"][0], {"name": "deepseek-flash", "key": "sk-abcdef123456"})
+        self.assertEqual(state["models"][0], {
+            "name": "deepseek-flash", "key": "sk-abcdef123456", "supportsFunctionCall": True,
+        })
         status, err = self.add_model("deepseek-flash", "sk-other")
         self.assertEqual(status, 409)
         self.assertIn("已存在", err["error"])
@@ -280,6 +328,14 @@ class AppTest(unittest.TestCase):
             "name": "deepseek-flash", "key": "sk-abcdef123456",
         })
         self.assertEqual(status, 200)
+        # 配置未变但重新测试后，可凭令牌刷新能力标记
+        status, retest = self.run_model_test("deepseek-flash", "sk-abcdef123456")
+        self.assertEqual(status, 200)
+        status, state = self.c.req("PUT", "/api/models/deepseek-flash", {
+            "name": "deepseek-flash", "key": "sk-abcdef123456", "testToken": retest["testToken"],
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(state["models"][0]["supportsFunctionCall"])
         # 修改配置需先通过连通测试
         status, err = self.c.req("PUT", "/api/models/deepseek-flash", {"name": "deepseek-v3", "key": "sk-new"})
         self.assertEqual(status, 400)
@@ -415,7 +471,8 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["workflow"], [{
             "id": "node-1", "memberId": "导演", "nodePromptIds": [],
-            "taskMaxTokens": 1024, "from": "UserInput", "to": "ShowUser",
+            "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8,
+            "from": "UserInput", "to": "ShowUser",
         }])
 
         # 引用已有节点与任务提示词
@@ -425,7 +482,8 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["workflow"][1], {
             "id": "node-2", "memberId": "产品经理", "nodePromptIds": [pid],
-            "taskMaxTokens": 1024, "from": "UserInput", "to": "node-1",
+            "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8,
+            "from": "UserInput", "to": "node-1",
         })
 
         # 更新节点：自身引用 / 非法引用被拒绝
@@ -444,7 +502,8 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["workflow"][0], {
             "id": "node-1", "memberId": "编剧", "nodePromptIds": [pid],
-            "taskMaxTokens": 2048, "from": "node-2", "to": "ShowUser",
+            "taskMaxTokens": 2048, "toolNames": [], "toolMaxRounds": 8,
+            "from": "node-2", "to": "ShowUser",
         })
 
         # 提示词内容变更：节点 nodePromptIds 与成员引用同步
@@ -557,8 +616,8 @@ class AppTest(unittest.TestCase):
         }, ensure_ascii=False), encoding="utf-8")
         store = module.Store(legacy_file)
         self.assertEqual(store.snapshot()["workflow"], [
-            {"id": "node-1", "memberId": "产品经理", "nodePromptIds": [], "taskMaxTokens": 1024, "from": "UserInput", "to": "node-2"},
-            {"id": "node-2", "memberId": "导演", "nodePromptIds": [], "taskMaxTokens": 1024, "from": "node-1", "to": "ShowUser"},
+            {"id": "node-1", "memberId": "产品经理", "nodePromptIds": [], "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8, "from": "UserInput", "to": "node-2"},
+            {"id": "node-2", "memberId": "导演", "nodePromptIds": [], "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8, "from": "node-1", "to": "ShowUser"},
         ])
         raw = json.loads(legacy_file.read_text(encoding="utf-8"))
         self.assertEqual(raw["workflow"][0]["memberId"], "产品经理")
@@ -786,10 +845,12 @@ class AppTest(unittest.TestCase):
             "node-1": [{
                 "inputPrompt": "你是导演，负责统筹全局。\n\n请输出一份拍摄计划。\n\n请确保节奏紧凑。\n\n写一份拍摄计划",
                 "outputPrompt": out1,
+                "toolCalls": [],
             }],
             "node-2": [{
                 "inputPrompt": f"你是编剧，负责台词。\n\n{out1}",
                 "outputPrompt": out2,
+                "toolCalls": [],
             }],
         }
         status, logs = self.c.req("GET", "/api/log")
@@ -859,6 +920,181 @@ class AppTest(unittest.TestCase):
         status, logs = self.c.req("GET", "/api/log")
         self.assertEqual(status, 200)
         self.assertEqual(logs["node-1"][-1]["outputPrompt"], expected)
+
+    def test_tools_loop_and_events(self):
+        status, tools = self.c.req("GET", "/api/tools")
+        self.assertEqual(status, 200)
+        names = [item["name"] for item in tools]
+        self.assertIn("calculator", names)
+        self.assertIn("get_current_time", names)
+
+        # 不支持 function calling 的模型：连通测试通过，但能力标记为 False
+        status, result = self.run_model_test("no-fc-model", "sk-valid-key")
+        self.assertEqual(status, 200)
+        self.assertFalse(result["supportsFunctionCall"])
+        status, state = self.add_model("no-fc-model", "sk-valid-key")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["models"][0]["supportsFunctionCall"], False)
+
+        status, result = self.run_model_test("deepseek-flash", "sk-valid-key")
+        self.assertEqual(status, 200)
+        self.assertTrue(result["supportsFunctionCall"])
+        status, state = self.add_model("deepseek-flash", "sk-valid-key")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["models"][1]["supportsFunctionCall"], True)
+
+        _, s = self.add_prompt("你是导演。")
+        pid = s["prompts"][0]["id"]
+        self.add_member("导演", [pid], "deepseek-flash")
+
+        # 节点工具字段校验
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "toolNames": ["nope"]})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "toolNames": "calculator"})
+        self.assertEqual(status, 400)
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "toolMaxRounds": 0})
+        self.assertEqual(status, 400)
+        status, state = self.c.req("POST", "/api/workflow", {
+            "memberId": "导演", "toolNames": ["calculator", "calculator"], "toolMaxRounds": 3,
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0]["toolNames"], ["calculator"])
+        self.assertEqual(state["workflow"][0]["toolMaxRounds"], 3)
+
+        # 运行：节点内部进入工具调用循环
+        self.mock_server.requests.clear()
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "算一下"})
+        self.assertEqual(status, 200)
+        step = result["steps"][0]
+        self.assertEqual(step["outputPrompt"], "工具结果：16")
+        self.assertEqual(len(step["toolCalls"]), 1)
+        call = step["toolCalls"][0]
+        self.assertEqual(call["name"], "calculator")
+        self.assertEqual(call["arguments"], json.dumps({"expression": "(3+5)*2"}))
+        self.assertEqual(call["result"], "16")
+        self.assertTrue(call["ok"])
+        self.assertEqual(len(self.mock_server.requests), 2)
+        first_req, second_req = self.mock_server.requests
+        self.assertEqual(first_req["tools"][0]["function"]["name"], "calculator")
+        self.assertEqual(first_req["messages"][0], {"role": "system", "content": "你是导演。"})
+        self.assertEqual(first_req["messages"][1], {"role": "user", "content": "算一下"})
+        second_msgs = second_req["messages"]
+        self.assertEqual(second_msgs[-2]["role"], "assistant")
+        self.assertEqual(second_msgs[-2]["content"], None)
+        self.assertEqual(second_msgs[-2]["tool_calls"][0]["id"], "call_mock_1")
+        self.assertEqual(
+            second_msgs[-1],
+            {"role": "tool", "tool_call_id": "call_mock_1", "content": "16"},
+        )
+
+        # 流式事件包含工具调用过程
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        body = json.dumps({"input": "再算一次"}, ensure_ascii=False).encode("utf-8")
+        conn.request("POST", "/api/workflow/run/stream", body=body, headers={"Content-Type": "application/json"})
+        res = conn.getresponse()
+        raw = res.read().decode("utf-8")
+        conn.close()
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        self.assertEqual(
+            [e["type"] for e in events],
+            ["start", "node_start", "node_tool_call", "node_tool_result", "node_done", "done"],
+        )
+        self.assertEqual(events[2]["name"], "calculator")
+        self.assertEqual(events[2]["arguments"], json.dumps({"expression": "(3+5)*2"}))
+        self.assertTrue(events[3]["ok"])
+        self.assertEqual(events[3]["result"], "16")
+        self.assertEqual(events[4]["toolCalls"][0]["name"], "calculator")
+        self.assertEqual(events[5]["steps"][0]["toolCalls"][0]["result"], "16")
+
+        # 日志带上工具调用 trace
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(logs["node-1"][0]["toolCalls"][0]["name"], "calculator")
+
+        # 模型幻觉调用未绑定工具：错误文本回喂模型，循环继续收敛
+        status, _ = self.add_model("bad-tool", "sk-valid-key")
+        self.assertEqual(status, 200)
+        self.add_member("幻觉", [pid], "bad-tool")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "幻觉", "toolNames": ["calculator"]})
+        self.assertEqual(status, 200)
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "算一下"})
+        self.assertEqual(status, 200)
+        bad_step = next(s for s in result["steps"] if s["id"] == "node-2")
+        self.assertFalse(bad_step["toolCalls"][0]["ok"])
+        self.assertIn("未绑定", bad_step["toolCalls"][0]["error"])
+        self.assertIn("未绑定", bad_step["outputPrompt"])
+
+        # 绑定工具但模型不支持 function calling：运行直接报错
+        self.add_member("编剧", [pid], "no-fc-model")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "编剧", "toolNames": ["calculator"]})
+        self.assertEqual(status, 200)
+        self.c.req("PUT", "/api/workflow/node-3", {"from": "UserInput", "to": "ShowUser"})
+        status, err = self.c.req("POST", "/api/workflow/run", {"input": "算一下"})
+        self.assertEqual(status, 400)
+        self.assertIn("不支持 function calling", err["error"])
+
+    def test_readfile_tool_workflow(self):
+        sample = self.data_file.parent / "sample.txt"
+        sample.write_text(
+            "季度复盘：本季度完成了 ReadFile 工具接入，并验证了路径越界拦截。",
+            encoding="utf-8",
+        )
+
+        status, tools = self.c.req("GET", "/api/tools")
+        self.assertEqual(status, 200)
+        names = [item["name"] for item in tools]
+        self.assertEqual(names[0], "ReadFile")
+
+        self.add_model("deepseek-flash", "sk-valid-key")
+        _, s = self.add_prompt("你是文档助手。")
+        pid = s["prompts"][0]["id"]
+        self.add_member("文档助手", [pid], "deepseek-flash")
+        status, _ = self.c.req("POST", "/api/workflow", {
+            "memberId": "文档助手", "toolNames": ["ReadFile"], "toolMaxRounds": 4,
+        })
+        self.assertEqual(status, 200)
+
+        self.mock_server.requests.clear()
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "读取 sample.txt 并总结"})
+        self.assertEqual(status, 200)
+        step = result["steps"][0]
+        self.assertEqual(
+            step["outputPrompt"],
+            "工具结果：季度复盘：本季度完成了 ReadFile 工具接入，并验证了路径越界拦截。",
+        )
+        self.assertEqual(step["toolCalls"][0]["name"], "ReadFile")
+        self.assertTrue(step["toolCalls"][0]["ok"])
+        self.assertIn("季度复盘", step["toolCalls"][0]["result"])
+        self.assertEqual(
+            self.mock_server.requests[0]["tools"][0]["function"]["name"],
+            "ReadFile",
+        )
+
+        # 路径越界：拒绝读取并回喂模型
+        self.add_model("read-outside", "sk-valid-key")
+        self.add_member("越界", [pid], "read-outside")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "越界", "toolNames": ["ReadFile"]})
+        self.assertEqual(status, 200)
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "读取外部文件"})
+        self.assertEqual(status, 200)
+        bad = next(s for s in result["steps"] if s["id"] == "node-2")
+        self.assertFalse(bad["toolCalls"][0]["ok"])
+        self.assertIn("根目录", bad["toolCalls"][0]["error"])
+
+    def test_tool_loop_round_limit(self):
+        status, _ = self.add_model("loop-forever", "sk-valid-key")
+        self.assertEqual(status, 200)
+        _, s = self.add_prompt("循环角色")
+        pid = s["prompts"][0]["id"]
+        self.add_member("循环", [pid], "loop-forever")
+        status, _ = self.c.req("POST", "/api/workflow", {
+            "memberId": "循环", "toolNames": ["get_current_time"], "toolMaxRounds": 2,
+        })
+        self.assertEqual(status, 200)
+        self.mock_server.requests.clear()
+        status, err = self.c.req("POST", "/api/workflow/run", {"input": "跑一下"})
+        self.assertEqual(status, 502)
+        self.assertIn("最大轮数", err["error"])
+        self.assertEqual(len(self.mock_server.requests), 2)
 
     def test_persistence_and_restart(self):
         self.add_model("deepseek-flash", "sk-1")
