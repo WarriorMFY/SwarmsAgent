@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>无人值守开发报告 · 2026-12-18 15:56–17:26</title>
+  <style>
+    :root {
+      --bg: #101214;
+      --panel: #171a1d;
+      --line: #2c3136;
+      --gold: #c9a227;
+      --gold-bright: #e2c68d;
+      --text: #e8e6e1;
+      --mut: #9aa0a6;
+      --ok: #7fb069;
+      --danger: #c06a60;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.75 "Microsoft YaHei", "PingFang SC", sans-serif;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 40px 28px 80px; }
+    h1 { font-size: 28px; margin: 0 0 8px; letter-spacing: 0.04em; }
+    h2 {
+      font-size: 18px;
+      margin: 40px 0 14px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--line);
+      color: var(--gold-bright);
+    }
+    h3 { font-size: 15px; margin: 24px 0 8px; color: var(--text); }
+    p { margin: 8px 0; }
+    .sub { color: var(--mut); font-size: 13px; }
+    .meta {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin: 22px 0 8px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .card .label {
+      color: var(--mut);
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    .card .value { font-size: 15px; color: var(--text); }
+    .ok { color: var(--ok); }
+    .gold { color: var(--gold-bright); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0;
+      background: var(--panel);
+      border: 1px solid var(--line);
+    }
+    th, td {
+      border: 1px solid var(--line);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+      font-size: 13px;
+    }
+    th { background: #1c2024; color: var(--gold-bright); font-weight: 600; }
+    ol, ul { margin: 6px 0 6px 22px; padding: 0; }
+    li { margin: 4px 0; }
+    code {
+      background: #202428;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      padding: 1px 5px;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12.5px;
+      color: var(--gold-bright);
+    }
+    pre {
+      background: #14171a;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 12px 14px;
+      overflow: auto;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 12.5px;
+      line-height: 1.6;
+      color: #d8d4cc;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      padding: 2px 8px;
+      border: 1px solid var(--gold);
+      border-radius: 999px;
+      color: var(--gold-bright);
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .note {
+      background: #1a1d16;
+      border-left: 3px solid var(--gold);
+      padding: 10px 14px;
+      margin: 14px 0;
+      color: #d8d4cc;
+    }
+    .step { margin: 4px 0 12px; }
+    a { color: var(--gold-bright); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="sub">WORKFLOW AGENTS · 无人值守开发报告</div>
+    <h1>工作流编排工作台多项功能增强（15:56–17:26）</h1>
+    <p class="sub">Prompt Atelier（projects/WorkflowAgents）· Python 标准库 HTTP 后端 + 原生 JS 前端 + unittest</p>
+
+    <div class="meta">
+      <div class="card">
+        <div class="label">任务开始时间</div>
+        <div class="value">2026-12-18 15:56:43</div>
+      </div>
+      <div class="card">
+        <div class="label">计划结束时间</div>
+        <div class="value">16:56:43（延长 30 分钟 → 17:26:43）</div>
+      </div>
+      <div class="card">
+        <div class="label">最终收尾时间</div>
+        <div class="value">2026-12-18 17:26:43（实际验证收尾约 17:25）</div>
+      </div>
+      <div class="card">
+        <div class="label">完成状态</div>
+        <div class="value ok">已全部完成 · 43 tests OK</div>
+      </div>
+      <div class="card">
+        <div class="label">收尾方式</div>
+        <div class="value">只改不提交（未执行 git commit / push）</div>
+      </div>
+      <div class="card">
+        <div class="label">审批状态 APPROVAL</div>
+        <div class="value">审批状态=未审批</div>
+      </div>
+      <div class="card">
+        <div class="label">关联 COMMIT</div>
+        <div class="value"><code>关联Commit=3d280bf</code></div>
+      </div>
+      <div class="card">
+        <div class="label">修改文件（4 个）</div>
+        <div class="value">Html/app.js · Html/style.css · Script/server.py · Script/tests/test_app.py</div>
+      </div>
+    </div>
+
+    <div class="note">
+      本次无人值守以时间驱动（原定 15:56:43–16:56:43，后延长 30 分钟至 17:26:43）。每个方向先通过选项页与你核对规格，完成后自动执行静态检查、unittest 全量测试与浏览器 E2E 验证，再进入下一方向。
+    </div>
+
+    <h2>一、任务总览与完成情况</h2>
+    <table>
+      <thead>
+        <tr><th>#</th><th>方向</th><th>本次实现内容</th><th>状态</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1</td>
+          <td>运行调试与可观测性</td>
+          <td>单节点重跑（基于运行快照的上游输入）；失败/取消运行继续运行（resumeFrom，复用未变节点，只调用必要模型）；运行详情展示节点快照、复用/重跑徽标。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+        <tr>
+          <td>2</td>
+          <td>条件分支与循环迭代</td>
+          <td>节点分支规则（keyword 关键词 <code>|</code> 分隔、regex 正则、default 默认分支），按序首个命中生效，未命中走默认或跳过下游并传播跳过；固定次数 <code>loopCount</code>（1–20），后续迭代附加上一次结果上下文。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+        <tr>
+          <td>3</td>
+          <td>时间线筛选与分组</td>
+          <td>运行详情时间线支持事件类型筛选、节点筛选、关键词搜索、仅看错误、按节点分组，显示筛选计数与空态；重开详情自动重置。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+        <tr>
+          <td>4</td>
+          <td>运行报告导出</td>
+          <td>运行详情导出：复制 Markdown 报告、下载 Markdown 报告、下载完整 JSON 原始记录。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+        <tr>
+          <td>5</td>
+          <td>工作流模板与导入导出</td>
+          <td>内置模板库（顺序流水线/并行分支与汇总/条件分支与默认分支/固定次数循环）；保存/套用/删除自定义模板；版本快照创建/回滚/删除（套用、导入、回滚前自动留存，最多 30 条）；整套流程 JSON 导出导入（重映射 ID、校验引用、自动快照）；单节点配置导入/导出（不带连接与分支规则）。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+        <tr>
+          <td>6</td>
+          <td>定时/批量运行（批量运行部分）</td>
+          <td>按输入列表逐条顺序运行（1–50 条），流式进度与逐条结果，单条失败不中断后续，运行记录写入批次标记，批次结果复制/导出 Markdown、JSON；提供 GET /api/batches 聚合接口。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+        <tr>
+          <td>7</td>
+          <td>运行对比 DIFF</td>
+          <td>选择任意两次运行记录进行对比：节点差异统计、最终输出并排对比、逐节点 A/B 输出与耗时差值、「有差异/未变化」徽标、输入提示词差异提示；支持复制/导出对比 Markdown 报告。</td>
+          <td class="ok">完成并验证</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>二、如何启动系统</h2>
+    <p>工作区已有虚拟环境 <code>.venv</code>，在仓库根目录 <code>d:\Data\SwarmFlowEnvir</code> 执行：</p>
+    <pre>.\.venv\Scripts\python.exe projects\WorkflowAgents\Script\server.py --port 8765</pre>
+    <p>然后用浏览器访问：<code>http://127.0.0.1:8765/</code>，左上角导航选择「03 工作流编排」（或直接访问 <code>http://127.0.0.1:8765/#workflow</code>）。</p>
+    <p class="sub">说明：本次收尾时 8765 主服务已运行最新后端，前端静态文件直接读取磁盘最新版本；如服务已停止，按上面命令重新启动即可。数据保存在项目 <code>Data/</code> 目录（data.json / log.json，模板与版本在首次使用时生成 templates.json / versions.json）。</p>
+
+    <h2>三、逐项验收操作指南</h2>
+
+    <h3>1. 单节点重跑与失败续跑</h3>
+    <p><span class="badge">入口</span>工作流编排页 → 运行两次结果 → 右侧「运行历史」点击某条运行记录打开运行详情。</p>
+    <ol class="step">
+      <li><strong>准备失败运行：</strong>在「模型配置」中准备一个会失败/不可用的模型，把某个成员改绑该模型；运行工作流直到在中间节点失败（运行详情状态为失败）。</li>
+      <li><strong>单节点重跑：</strong>打开该次运行的详情，在失败节点对应的「节点快照」区域点击「重跑该节点」。预期生成一条独立的「节点重跑」记录（来源运行保持不变），其节点输入来自来源运行保存的上游输出快照。</li>
+      <li><strong>修复后续跑：</strong>把成员模型改回可用模型，回到失败运行详情，点击底部「继续运行」。预期：已成功且配置未变化的节点显示「复用」且不再调用模型，只重新执行失败节点及下游，新记录标记 <code>resumedFrom</code>，全部成功。</li>
+      <li><strong>无需真实模型也可验证：</strong>可参考 <code>workspace/mock_llm.py</code> 启动本地模拟模型（默认 8790 端口，模型名 <code>mock-fail</code> 返回 500），用环境变量 <code>WF_MODEL_TEST_URL=http://127.0.0.1:8790/chat/completions</code> 启动一个测试端口服务进行验收。</li>
+    </ol>
+
+    <h3>2. 条件分支与循环迭代</h3>
+    <p><span class="badge">入口</span>工作流编排 → 打开任一节点页（节点项「打开」按钮）→ 「条件分支规则 BRANCH RULES」与「循环次数 LOOP COUNT」。</p>
+    <ol class="step">
+      <li><strong>配置节点：</strong>在节点页的「下游 TO」勾选两个下游节点；在 BRANCH RULES 中启用其中一条为「关键词（| 分隔）」并填如 <code>通过|OK</code>，另一条设为「默认分支」；保存节点配置。</li>
+      <li><strong>验证分支：</strong>运行工作流，分别输入包含「通过」与不包含关键词的内容。预期：命中关键词时只执行对应分支节点，另一分支在运行详情中显示「已跳过」；未命中时走默认分支；运行详情的「已跳过节点」与时间线中可见跳过原因「条件分支未命中」/「上游节点已跳过」。</li>
+      <li><strong>验证循环：</strong>把某节点「循环次数」设为 3（范围 1–20），保存并运行。预期：该节点依次执行 3 次迭代，时间线中出现 ITER 1/2/3 事件，运行详情展示「迭代输出 ITERATIONS」，下一次迭代用户消息追加 <code>【上一次迭代结果】</code>；迭代失败同样支持重试。</li>
+      <li><strong>校验拦截：</strong>尝试对非下游节点配置分支、设置两个默认分支、填写非法正则等，保存时应返回明确错误提示。</li>
+    </ol>
+
+    <h3>3. 时间线筛选与分组</h3>
+    <p><span class="badge">入口</span>运行历史 → 打开任意运行详情 → 时间线工具栏。</p>
+    <ol class="step">
+      <li>在时间线工具栏选择事件类型或节点过滤，观察计数形如「02 / 05」的筛选结果。</li>
+      <li>在搜索框输入关键词（如 <code>ITER</code> 或节点输出片段），预期时间线即时过滤，无匹配显示空态。</li>
+      <li>勾选「仅看错误」：无错误时显示空态，有失败事件时仅保留错误相关事件。</li>
+      <li>勾选「按节点分组」：事件按节点分组展示；关闭并重新打开运行详情时筛选条件自动重置。</li>
+    </ol>
+
+    <h3>4. 运行报告导出</h3>
+    <p><span class="badge">入口</span>运行详情底部操作栏。</p>
+    <ol class="step">
+      <li>点击「复制 Markdown」：出现「运行报告 Markdown 已复制」，可粘贴到任意编辑器查看。</li>
+      <li>点击「导出 Markdown」：浏览器下载 <code>&lt;runId&gt;.md</code>，内容包含概要表、输入、输出/错误、节点快照（含复用/跳过信息）、完整时间线。</li>
+      <li>点击「导出 JSON」：下载 <code>&lt;runId&gt;.json</code>，为完整运行记录原始 JSON。</li>
+    </ol>
+
+    <h3>5. 工作流模板与导入导出</h3>
+    <p><span class="badge">入口</span>工作流编排页 → 右侧「模板与版本」面板。</p>
+    <ol class="step">
+      <li><strong>模板库：</strong>点击「模板库」，弹窗应列出 4 个带「内置」标签的模板（顺序流水线 / 并行分支与汇总 / 条件分支与默认分支 / 固定次数循环）。</li>
+      <li><strong>保存模板：</strong>在弹窗顶部输入模板名称与说明，点击「保存当前工作流为模板」，列表出现自定义模板（带「删除」按钮），并写入 <code>Data/templates.json</code>；同名再次保存应提示已存在。</li>
+      <li><strong>套用模板：</strong>点击任意模板行「套用」，弹窗关闭并提示「已套用模板「…」」；工作流按模板重建（内置模板成员按现有成员顺序循环分配），原有工作流非空时自动生成「套用模板前 · …」版本快照。</li>
+      <li><strong>版本快照：</strong>点击「版本快照」，可看到自动快照（带「自动」标签）；输入名称点击「创建当前工作流快照」创建命名快照；修改工作流（如新增节点）后点击某快照「回滚」，工作流恢复到该快照并自动生成「回滚前自动快照」；「删除」可移除快照。</li>
+      <li><strong>导出流程：</strong>点击「导出流程」，提示「工作流 JSON 已导出」，下载文件包含 <code>format: "workflow-agents.workflow"</code> 与 <code>workflow</code> 节点数组。</li>
+      <li><strong>导入流程：</strong>点击「导入流程」，粘贴导出文件内容或形如 <code>{"workflow":[{"id":"x","memberId":"甲","from":["UserInput"],"to":["y"]},{"id":"y","memberId":"乙","from":["x"],"to":["ShowUser"]}]}</code> 的 JSON（也可选择文件），点击「导入流程」。预期节点 ID 自动重编号为 node-1、node-2…，单边连接自动补全，提示「工作流已导入」，并自动保存「导入流程前自动快照」；若成员不存在/引用非法/超过 200 节点则报错且不改变当前工作流。</li>
+      <li><strong>节点导出/导入：</strong>进入节点页点右上角「导出节点 JSON」下载该节点配置；在工作流页点「导入节点」粘贴节点 JSON 并提交，预期新增节点（自动进入该节点页），只复制成员、提示词、预算、工具、重试、循环、标签等配置，<strong>不复制</strong>上下游连接与分支规则；不存在的提示词会被忽略。</li>
+    </ol>
+
+    <h3>6. 批量运行</h3>
+    <p><span class="badge">入口</span>工作流编排页 → 「模板与版本」面板 → 金色「批量运行」按钮。</p>
+    <ol class="step">
+      <li>点击「批量运行」，输入批次名称（可选），在输入列表每行填写一条输入（最多 50 条；也支持粘贴 JSON 字符串数组）。输入为空时点击「开始批量运行」应提示「请至少输入一条输入」且弹窗不关闭。</li>
+      <li>填写 2 条不同输入后点击「开始批量运行」：按钮禁用，弹窗内显示 <code>BATCH · 运行中</code> 与进度计数，各条目从「等待中」→「运行中」→「成功/失败」，展示输入、输出（或错误）、耗时与运行 ID。</li>
+      <li>运行完成后汇总显示「共 N 条 · 成功 X · 失败 Y · 取消 Z」，并出现「复制 Markdown」「导出 Markdown」「导出 JSON」按钮，分别提示「批量报告 Markdown 已复制 / 已下载」「批量结果 JSON 已下载」。</li>
+      <li>关闭弹窗后，右侧「运行历史」自动刷新，对应运行条目带有 <code>[批次 名称 #序号/总数]</code> 前缀。</li>
+      <li>抗失败验证：让某个成员绑定会失败的模型后批量运行 2 条输入，预期两条均记录为失败、互不影响且批次继续执行完毕；也可调用 <code>GET /api/batches</code> 查看后端批次汇总。</li>
+    </ol>
+
+    <h3>7. 运行对比 DIFF</h3>
+    <p><span class="badge">入口</span>工作流编排页 → 「模板与版本」面板 → 「运行对比」（需至少有 2 条运行记录）。</p>
+    <ol class="step">
+      <li>点击「运行对比」，弹窗自动选择最新两条运行（A 基准、B 对比）并立即展示对比结果。</li>
+      <li>检查汇总行：如「节点差异 3 / 4：node-1、node-3、node-4 · 最终输出不同」，下方有「最终输出对比」两栏与逐节点卡片；差异节点带「有差异」徽标并显示耗时变化（如 <code>5140 ms → 3047 ms（-2093 ms）</code>），相同节点显示「未变化」，被跳过节点显示「已跳过」。</li>
+      <li>切换 A/B 下拉框（例如选同一条运行）后点击「对比」，预期汇总变为「节点差异 0 / …（完全一致） · 最终输出一致」。</li>
+      <li>点击「复制对比 Markdown」「导出 Markdown」，分别提示「运行对比 Markdown 已复制」「运行对比 Markdown 已下载」。</li>
+    </ol>
+
+    <h2>四、自动化测试验收</h2>
+    <p>在仓库根目录执行：</p>
+    <pre>.\.venv\Scripts\python.exe projects\WorkflowAgents\Script\tests\test_app.py</pre>
+    <p>预期结果：<span class="ok">Ran 43 tests ... OK</span>（约 57 秒）。测试覆盖接口校验、持久化、运行调度、重试/取消、续跑与单节点重跑、条件分支与跳过传播、固定次数循环、模板库/版本快照/流程导入导出/单节点导入、批量运行与批次聚合、静态页面关键标记等。</p>
+    <p class="sub">前端语法自检：<code>node --check projects\WorkflowAgents\Html\app.js</code>；后端语法自检：<code>.\.venv\Scripts\python.exe -m py_compile projects\WorkflowAgents\Script\server.py</code>。</p>
+
+    <h2>五、浏览器 E2E 验证记录</h2>
+    <p>本次每个方向均使用临时数据目录（<code>workspace/e2e_*</code>）与本地 mock 模型（8790）在临时端口（8767）执行浏览器端到端验证，验证后已清理临时服务，不影响主服务 8765 的数据。主要截图文件（位于工作区临时目录 <code>workspace/</code>，不进 git）：</p>
+    <table>
+      <thead><tr><th>方向</th><th>验证要点</th><th>截图</th></tr></thead>
+      <tbody>
+        <tr><td>单节点重跑与续跑</td><td>失败 → 快照 → 单节点重跑 → 修复模型 → 继续运行（仅补跑必要节点，复用徽标）</td><td>verify-resume-01..06*.png</td></tr>
+        <tr><td>条件分支与循环</td><td>关键词命中/默认分支、跳过传播、3 次循环、时间线 ITER 事件</td><td>verify-branch-01..06*.png</td></tr>
+        <tr><td>时间线筛选/分组</td><td>类型/节点/搜索/仅看错误/按节点分组/重开重置</td><td>verify-timeline-01..06*.png</td></tr>
+        <tr><td>运行报告导出</td><td>复制/导出 Markdown、导出 JSON</td><td>verify-report-01..03*.png</td></tr>
+        <tr><td>模板与导入导出</td><td>模板库/保存/套用/删除、版本快照/回滚、流程与节点导入导出</td><td>verify-tpl-01..05、verify-ver-01..03、verify-io-01..04*.png</td></tr>
+        <tr><td>批量运行</td><td>空输入校验、2 条批量运行、进度与导出、历史批次前缀、自动刷新复验</td><td>verify-batch-01..07*.png</td></tr>
+        <tr><td>运行对比 DIFF</td><td>默认对比、同记录对比、复制/导出 Markdown</td><td>verify-diff-01..03*.png</td></tr>
+      </tbody>
+    </table>
+
+    <h2>六、交付与注意事项</h2>
+    <ul>
+      <li><strong>改动范围：</strong>仅修改 <code>projects/WorkflowAgents/Html/app.js</code>、<code>Html/style.css</code>、<code>Script/server.py</code>、<code>Script/tests/test_app.py</code> 四个文件；本次开发过程中未执行 git commit / push，全部改动保留在工作区，后续统一提交时关联 Commit 为 <code>3d280bf</code>，审批状态=未审批。</li>
+      <li><strong>数据文件：</strong>模板与版本快照采用独立文件 <code>Data/templates.json</code>、<code>Data/versions.json</code> 存储，不改动 <code>data.json</code> 既有四字段结构；仅在首次保存模板/创建快照时生成。</li>
+      <li><strong>运行中保护：</strong>工作流运行期间，模板套用/回滚、流程/节点导入、批量运行等会覆盖或并行执行的操作会给出提示并阻止。</li>
+      <li><strong>浏览器操作提示：</strong>若页面看到的是旧版本界面，请按 <code>Ctrl+F5</code> 强制刷新；运行批量任务时请勿关闭弹窗，完成后历史会自动刷新。</li>
+      <li><strong>后续可选方向：</strong>历史批次独立面板（查看/导出旧批次）、失败条目一键重试、运行对比的逐行文本 DIFF、定时调度触发等。</li>
+    </ul>
+  </div>
+</body>
+</html>
