@@ -14,7 +14,8 @@ from pathlib import Path
 
 MAX_RESULT_CHARS = 4000
 MAX_READ_BYTES = 256 * 1024
-DEFAULT_READ_ROOT = Path(__file__).resolve().parents[2]
+MAX_WRITE_BYTES = 256 * 1024
+DEFAULT_READ_ROOT = Path(__file__).resolve().parents[3]
 
 
 class ToolError(Exception):
@@ -94,17 +95,30 @@ def _count_text(arguments: dict) -> str:
     )
 
 
-def _read_file(arguments: dict) -> str:
-    raw = arguments.get("path")
+def _file_root() -> Path:
+    return Path(
+        os.environ.get("WF_FILE_ROOT")
+        or os.environ.get("WF_READ_FILE_ROOT")
+        or DEFAULT_READ_ROOT
+    ).resolve()
+
+
+def _resolve_file_target(raw, action: str) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ToolError("path 必须是非空字符串")
-    root = Path(os.environ.get("WF_READ_FILE_ROOT") or DEFAULT_READ_ROOT).resolve()
+    root = _file_root()
     candidate = Path(raw.strip())
     target = (candidate if candidate.is_absolute() else root / candidate).resolve()
     try:
         target.relative_to(root)
     except ValueError:
-        raise ToolError(f"路径超出允许读取的根目录：{root}")
+        raise ToolError(f"路径超出允许{action}的根目录：{root}")
+    return target
+
+
+def _read_file(arguments: dict) -> str:
+    raw = arguments.get("path")
+    target = _resolve_file_target(raw, "读取")
     if not target.exists():
         raise ToolError(f"文件不存在：{raw.strip()}")
     if not target.is_file():
@@ -127,6 +141,22 @@ def _read_file(arguments: dict) -> str:
     return text
 
 
+def _write_file(arguments: dict) -> str:
+    raw = arguments.get("path")
+    target = _resolve_file_target(raw, "写入")
+    content = arguments.get("content")
+    if not isinstance(content, str):
+        raise ToolError("content 必须是字符串")
+    data = content.encode("utf-8")
+    if len(data) > MAX_WRITE_BYTES:
+        raise ToolError(f"写入内容过大（{len(data)} 字节），超过上限 {MAX_WRITE_BYTES} 字节")
+    if target.exists() and target.is_dir():
+        raise ToolError(f"目标路径是目录，无法写入文件：{raw.strip()}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return f"已写入文件：{raw.strip()}（{len(content)} 字符）"
+
+
 _TOOLS: dict[str, dict] = {
     "ReadFile": {
         "name": "ReadFile",
@@ -140,6 +170,20 @@ _TOOLS: dict[str, dict] = {
             "additionalProperties": False,
         },
         "handler": _read_file,
+    },
+    "WriteFile": {
+        "name": "WriteFile",
+        "description": "向本地根目录内写入文本文件（不存在则创建，存在则覆盖，自动创建父目录）。path 为相对根目录的文件路径，例如 workspace/result.md。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "要写入的文件路径，相对于允许写入的根目录"},
+                "content": {"type": "string", "description": "要写入的完整文本内容"},
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+        "handler": _write_file,
     },
     "get_current_time": {
         "name": "get_current_time",

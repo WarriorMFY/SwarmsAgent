@@ -928,6 +928,14 @@ function nodeRefLabel(id) {
   return String(id || '');
 }
 
+function workflowUsesUserInput() {
+  return state.workflow.some((n) => n.from === USER_INPUT);
+}
+
+function workflowUsesShowUser() {
+  return state.workflow.some((n) => n.to === SHOW_USER);
+}
+
 /* ---------- run history ---------- */
 function runStatusLabel(status) {
   if (status === 'success') return '成功';
@@ -1215,7 +1223,7 @@ function workflowHTML() {
             <span class="conn-id">${esc(node.id)}</span>
             <span class="node-item-role">${esc(node.memberId)}</span>
           </div>
-          <div class="node-item-flow">${esc(nodeRefLabel(node.from))} <span class="dash">→</span> ${esc(nodeRefLabel(node.to))}</div>
+          <div class="node-item-flow">${esc(node.from ? nodeRefLabel(node.from) : '起点')} <span class="dash">→</span> ${esc(node.to ? nodeRefLabel(node.to) : '终点')}</div>
         </div>
         <div class="node-item-actions">
           <button type="button" class="icon-btn" data-action="open-node-page" data-id="${esc(node.id)}">打开</button>
@@ -1484,9 +1492,15 @@ function nodePageHTML(node) {
   const nodePrompts = (node.nodePromptIds || [])
     .map((pid) => ({ id: pid, content: promptContent(pid) }))
     .filter((p) => p.content);
-  const inbound = state.workflow.filter((n) => n.to === node.id).map((n) => n.id);
-  const outbound = state.workflow.filter((n) => n.from === node.id).map((n) => n.id);
-  const budget = Number.isInteger(node.taskMaxTokens) && node.taskMaxTokens > 0 ? node.taskMaxTokens : 1024;
+  const inbound = [
+    ...(node.from === USER_INPUT ? ['用户输入'] : []),
+    ...state.workflow.filter((n) => n.to === node.id).map((n) => n.id),
+  ];
+  const outbound = [
+    ...state.workflow.filter((n) => n.from === node.id).map((n) => n.id),
+    ...(node.to === SHOW_USER ? ['展示给用户'] : []),
+  ];
+  const budget = Number.isInteger(node.taskMaxTokens) && node.taskMaxTokens > 0 ? node.taskMaxTokens : 10000;
   const toolRounds = Number.isInteger(node.toolMaxRounds) && node.toolMaxRounds > 0 ? node.toolMaxRounds : 8;
   const selectedTools = Array.isArray(node.toolNames) ? node.toolNames : [];
   const memberOptions = state.members.map((m) =>
@@ -1494,10 +1508,12 @@ function nodePageHTML(node) {
   ).join('');
   const otherNodes = state.workflow.filter((n) => n.id !== node.id);
   const fromOptions = [
+    `<option value="" ${!node.from ? 'selected' : ''}>无（作为起点）</option>`,
     `<option value="${USER_INPUT}" ${node.from === USER_INPUT ? 'selected' : ''}>用户输入</option>`,
     ...otherNodes.map((n) => `<option value="${esc(n.id)}" ${node.from === n.id ? 'selected' : ''}>${esc(n.id)} · ${esc(n.memberId)}</option>`),
   ].join('');
   const toOptions = [
+    `<option value="" ${!node.to ? 'selected' : ''}>无（作为终点）</option>`,
     `<option value="${SHOW_USER}" ${node.to === SHOW_USER ? 'selected' : ''}>展示给用户</option>`,
     ...otherNodes.map((n) => `<option value="${esc(n.id)}" ${node.to === n.id ? 'selected' : ''}>${esc(n.id)} · ${esc(n.memberId)}</option>`),
   ].join('');
@@ -1584,10 +1600,12 @@ function openNodeModal() {
     `<option value="${esc(m.role)}">${esc(m.role)}</option>`
   ).join('');
   const fromOptions = [
+    `<option value="">无（作为起点）</option>`,
     `<option value="${USER_INPUT}">用户输入</option>`,
     ...state.workflow.map((n) => `<option value="${esc(n.id)}">${esc(n.id)} · ${esc(n.memberId)}</option>`),
   ].join('');
   const toOptions = [
+    `<option value="">无（作为终点）</option>`,
     `<option value="${SHOW_USER}">展示给用户</option>`,
     ...state.workflow.map((n) => `<option value="${esc(n.id)}">${esc(n.id)} · ${esc(n.memberId)}</option>`),
   ].join('');
@@ -1615,7 +1633,7 @@ function openNodeModal() {
         </div>
         <label class="field">
           <span class="field-label">任务最大token预算 MAX TOKENS</span>
-          <input class="input" name="taskMaxTokens" type="number" min="1" step="1" required value="1024">
+          <input class="input" name="taskMaxTokens" type="number" min="1" step="1" required value="10000">
         </label>
         <label class="field">
           <span class="field-label">工具最大轮数 TOOL ROUNDS</span>
@@ -1711,6 +1729,13 @@ function startRunFlow() {
   }
   if (run.state === 'running') return;
   resetRunState();
+  if (!workflowUsesUserInput()) {
+    // 未连接 UserInput：不弹输入框，源节点直接以空输入运行
+    selectedNodeId = null;
+    render();
+    runWorkflowStream('');
+    return;
+  }
   run.state = 'awaiting_input';
   selectedNodeId = USER_INPUT;
   render();
@@ -1859,6 +1884,8 @@ function handleRunEvent(event) {
       run.doneCount = run.total;
       scheduleRender();
       finishLiveRun();
+      // 连接了 ShowUser 时才弹框向页面输出结果
+      if (workflowUsesShowUser() && run.result) showRunResult(run.result);
       break;
     default:
       break;

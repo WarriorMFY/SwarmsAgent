@@ -23,8 +23,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent
-WEB_DIR = BASE_DIR / "web"
-DEFAULT_DATA_FILE = BASE_DIR / "data.json"
+PROJECT_DIR = BASE_DIR.parent
+WEB_DIR = PROJECT_DIR / "Html"
+DEFAULT_DATA_FILE = PROJECT_DIR / "Data" / "data.json"
 
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
@@ -37,7 +38,7 @@ MODEL_TEST_PROMPT = "请只回复两个字：通过"
 MODEL_TEST_TIMEOUT = float(os.environ.get("WF_MODEL_TEST_TIMEOUT", "30"))
 MODEL_RUN_TIMEOUT = float(os.environ.get("WF_MODEL_RUN_TIMEOUT", "120"))
 MODEL_RUN_MAX_TOKENS = int(os.environ.get("WF_MODEL_RUN_MAX_TOKENS", "8192"))
-DEFAULT_TASK_MAX_TOKENS = 1024
+DEFAULT_TASK_MAX_TOKENS = 10000
 DEFAULT_TOOL_MAX_ROUNDS = 8
 TEST_TOKEN_TTL = 600
 
@@ -140,6 +141,19 @@ def _normalize_node_tools(items: list) -> bool:
         if not isinstance(rounds, int) or isinstance(rounds, bool) or rounds <= 0:
             item["toolMaxRounds"] = DEFAULT_TOOL_MAX_ROUNDS
             changed = True
+    return changed
+
+
+def _normalize_node_links(items: list) -> bool:
+    """为缺少 from/to 字段的节点补 None，表示不连接 UserInput/ShowUser。"""
+    changed = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("from", "to"):
+            if key not in item:
+                item[key] = None
+                changed = True
     return changed
 
 
@@ -422,6 +436,8 @@ class Store:
             data["workflow"] = migrated
         if _normalize_node_prompts(data["workflow"]):
             changed = True
+        if _normalize_node_links(data["workflow"]):
+            changed = True
         if _normalize_node_budget(data["workflow"]):
             changed = True
         if _normalize_node_tools(data["workflow"]):
@@ -585,19 +601,21 @@ class Store:
                 node_prompt_ids.append(pid)
         node_ids = {n.get("id") for n in self.data["workflow"]}
         self_id = existing.get("id") if existing else None
-        from_id = payload.get("from", existing.get("from") if existing else USER_INPUT)
-        if from_id != USER_INPUT:
-            if not isinstance(from_id, str) or from_id not in node_ids:
-                raise ApiError(400, "from 必须是 UserInput 或已存在的节点 ID")
+        raw_from = payload.get("from", existing.get("from") if existing else None)
+        from_id = None if raw_from in (None, "") else raw_from
+        if from_id is not None:
+            if not isinstance(from_id, str) or (from_id != USER_INPUT and from_id not in node_ids):
+                raise ApiError(400, "from 必须为空、UserInput 或已存在的节点 ID")
             if from_id == self_id:
                 raise ApiError(400, "节点不能引用自身")
-        to_id = payload.get("to", existing.get("to") if existing else SHOW_USER)
-        if to_id != SHOW_USER:
-            if not isinstance(to_id, str) or to_id not in node_ids:
-                raise ApiError(400, "to 必须是 ShowUser 或已存在的节点 ID")
+        raw_to = payload.get("to", existing.get("to") if existing else None)
+        to_id = None if raw_to in (None, "") else raw_to
+        if to_id is not None:
+            if not isinstance(to_id, str) or (to_id != SHOW_USER and to_id not in node_ids):
+                raise ApiError(400, "to 必须为空、ShowUser 或已存在的节点 ID")
             if to_id == self_id:
                 raise ApiError(400, "节点不能引用自身")
-        if from_id == to_id:
+        if from_id is not None and from_id == to_id:
             raise ApiError(400, "from 与 to 不能相同")
         raw_budget = payload.get("taskMaxTokens")
         if raw_budget is None:
@@ -925,7 +943,13 @@ class Store:
         return order, incoming
 
     def run_workflow(self, payload: dict, on_event=None) -> dict:
-        user_input = clean_text(payload.get("input"), "输入提示词")
+        raw_input = payload.get("input")
+        if raw_input is None:
+            user_input = ""
+        elif isinstance(raw_input, str):
+            user_input = raw_input.strip()
+        else:
+            raise ApiError(400, "输入提示词必须是文本")
         with self.lock:
             nodes = copy.deepcopy(self.data["workflow"])
             if not nodes:
@@ -980,6 +1004,7 @@ class Store:
                     "toolMaxRounds": node.get("toolMaxRounds", DEFAULT_TOOL_MAX_ROUNDS),
                     "system": "\n\n".join(system_parts),
                     "sources": [src for src in incoming.get(nid, []) if src in node_map],
+                    "useUserInput": node.get("from") == USER_INPUT,
                 })
 
         run_id = (
@@ -1027,13 +1052,19 @@ class Store:
         try:
             for index, item in enumerate(plan, start=1):
                 nid = item["id"]
-                upstream = [outputs[src] for src in item["sources"] if src in outputs]
-                node_input = "\n\n".join(upstream) if upstream else user_input
+                input_parts = []
+                if item["useUserInput"] and user_input:
+                    input_parts.append(user_input)
+                input_parts.extend(outputs[src] for src in item["sources"] if src in outputs)
+                node_input = "\n\n".join(input_parts)
                 messages = []
                 if item["system"]:
                     messages.append({"role": "system", "content": item["system"]})
-                messages.append({"role": "user", "content": node_input})
-                input_prompt = f"{item['system']}\n\n{node_input}" if item["system"] else node_input
+                if node_input:
+                    messages.append({"role": "user", "content": node_input})
+                if not messages:
+                    messages.append({"role": "user", "content": ""})
+                input_prompt = "\n\n".join(p for p in (item["system"], node_input) if p)
                 if on_event:
                     on_event({
                         "type": "node_start", "runId": run_id, "id": nid,
@@ -1078,7 +1109,15 @@ class Store:
 
             leaves = [nid for nid in order if node_map[nid].get("to") == SHOW_USER]
             if not leaves:
-                leaves = [nid for nid in order if nid in outputs]
+                # 未连接 ShowUser：结果仅在运行记录展示，按无下游的终端节点汇总
+                leaves = [
+                    nid for nid in order
+                    if nid in outputs and not any(
+                        other is not node_map[nid]
+                        and (other.get("from") == nid or other.get("to") == nid)
+                        for other in nodes
+                    )
+                ]
             final_output = "\n\n".join(outputs[nid] for nid in leaves if nid in outputs)
         except ApiError as exc:
             finish_run("failed", error=exc.message)

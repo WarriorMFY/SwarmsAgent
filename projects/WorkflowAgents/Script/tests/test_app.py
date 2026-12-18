@@ -83,6 +83,9 @@ class MockLLMHandler(BaseHTTPRequestHandler):
             if fn_name == "ReadFile":
                 read_path = "../outside.txt" if model == "read-outside" else "sample.txt"
                 arguments = json.dumps({"path": read_path})
+            elif fn_name == "WriteFile":
+                write_path = "../outside.txt" if model == "read-outside" else "result.txt"
+                arguments = json.dumps({"path": write_path, "content": "工具写入结果"})
             elif fn_name == "calculator":
                 arguments = json.dumps({"expression": "(3+5)*2"})
             elif fn_name == "count_text":
@@ -469,13 +472,13 @@ class AppTest(unittest.TestCase):
         status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演", "taskMaxTokens": 1.5})
         self.assertEqual(status, 400)
 
-        # 默认值：UserInput -> ShowUser，nodePromptIds 为空列表，taskMaxTokens 默认 1024
+        # 默认值：不连接 UserInput/ShowUser（from/to 为 null），nodePromptIds 为空列表，taskMaxTokens 默认 10000
         status, state = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
         self.assertEqual(status, 200)
         self.assertEqual(state["workflow"], [{
             "id": "node-1", "memberId": "导演", "nodePromptIds": [],
-            "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8,
-            "from": "UserInput", "to": "ShowUser",
+            "taskMaxTokens": 10000, "toolNames": [], "toolMaxRounds": 8,
+            "from": None, "to": None,
         }])
 
         # 引用已有节点与任务提示词
@@ -485,7 +488,7 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["workflow"][1], {
             "id": "node-2", "memberId": "产品经理", "nodePromptIds": [pid],
-            "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8,
+            "taskMaxTokens": 10000, "toolNames": [], "toolMaxRounds": 8,
             "from": "UserInput", "to": "node-1",
         })
 
@@ -619,12 +622,12 @@ class AppTest(unittest.TestCase):
         }, ensure_ascii=False), encoding="utf-8")
         store = module.Store(legacy_file)
         self.assertEqual(store.snapshot()["workflow"], [
-            {"id": "node-1", "memberId": "产品经理", "nodePromptIds": [], "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8, "from": "UserInput", "to": "node-2"},
-            {"id": "node-2", "memberId": "导演", "nodePromptIds": [], "taskMaxTokens": 1024, "toolNames": [], "toolMaxRounds": 8, "from": "node-1", "to": "ShowUser"},
+            {"id": "node-1", "memberId": "产品经理", "nodePromptIds": [], "taskMaxTokens": 10000, "toolNames": [], "toolMaxRounds": 8, "from": "UserInput", "to": "node-2"},
+            {"id": "node-2", "memberId": "导演", "nodePromptIds": [], "taskMaxTokens": 10000, "toolNames": [], "toolMaxRounds": 8, "from": "node-1", "to": "ShowUser"},
         ])
         raw = json.loads(legacy_file.read_text(encoding="utf-8"))
         self.assertEqual(raw["workflow"][0]["memberId"], "产品经理")
-        self.assertEqual(raw["workflow"][0]["taskMaxTokens"], 1024)
+        self.assertEqual(raw["workflow"][0]["taskMaxTokens"], 10000)
 
         # 节点旧字段 nodePromptId（字符串）迁移为 nodePromptIds（列表）
         node_legacy = Path(self.tmpdir.name) / "legacy_node_prompt.json"
@@ -641,7 +644,7 @@ class AppTest(unittest.TestCase):
         raw2 = json.loads(node_legacy.read_text(encoding="utf-8"))
         self.assertNotIn("nodePromptId", raw2["workflow"][0])
         self.assertEqual(raw2["workflow"][0]["nodePromptIds"], ["p1"])
-        self.assertEqual(raw2["workflow"][0]["taskMaxTokens"], 1024)
+        self.assertEqual(raw2["workflow"][0]["taskMaxTokens"], 10000)
 
     def test_member_prompt_content_upsert(self):
         self.add_model("deepseek-flash", "sk-1")
@@ -828,14 +831,16 @@ class AppTest(unittest.TestCase):
         self.add_member("导演", [role_pid], "deepseek-flash")
         self.add_member("编剧", [writer_pid], "deepseek-flash")
 
-        # 建立链：node-1（导演，带两个任务提示词）-> node-2（编剧）-> ShowUser
+        # 建立链：UserInput -> node-1（导演，带两个任务提示词）-> node-2（编剧）-> ShowUser
         status, _ = self.c.req("POST", "/api/workflow", {
-            "memberId": "导演", "nodePromptIds": [task_pid, extra_pid],
+            "memberId": "导演", "nodePromptIds": [task_pid, extra_pid], "from": "UserInput",
         })
         self.assertEqual(status, 200)
         status, _ = self.c.req("POST", "/api/workflow", {"memberId": "编剧"})
         self.assertEqual(status, 200)
         status, state = self.c.req("PUT", "/api/workflow/node-2", {"from": "node-1"})
+        self.assertEqual(status, 200)
+        status, state = self.c.req("PUT", "/api/workflow/node-2", {"to": "ShowUser"})
         self.assertEqual(status, 200)
         status, state = self.c.req("PUT", "/api/workflow/node-1", {"to": "node-2"})
         self.assertEqual(status, 200)
@@ -854,8 +859,8 @@ class AppTest(unittest.TestCase):
 
         # 运行请求：节点角色提示词 + 任务提示词作为 system，上游输出作为下游 user 输入
         self.assertEqual(len(self.mock_server.requests), 2)
-        self.assertEqual(self.mock_server.requests[0]["max_tokens"], 1024)
-        self.assertEqual(self.mock_server.requests[1]["max_tokens"], 1024)
+        self.assertEqual(self.mock_server.requests[0]["max_tokens"], 10000)
+        self.assertEqual(self.mock_server.requests[1]["max_tokens"], 10000)
         first_msgs = self.mock_server.requests[0]["messages"]
         self.assertEqual(first_msgs[0], {
             "role": "system",
@@ -932,13 +937,15 @@ class AppTest(unittest.TestCase):
         # 校验阶段错误仍返回普通 JSON 400
         status, err = self.c.req("POST", "/api/workflow/run/stream", {"input": "  "})
         self.assertEqual(status, 400)
-        self.assertIn("输入提示词", err["error"])
+        self.assertIn("节点", err["error"])
 
         self.add_model("deepseek-flash", "sk-1")
         _, s = self.add_prompt("你是导演。")
         role_pid = s["prompts"][0]["id"]
         self.add_member("导演", [role_pid], "deepseek-flash")
-        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        status, _ = self.c.req("POST", "/api/workflow", {
+            "memberId": "导演", "from": "UserInput", "to": "ShowUser",
+        })
         self.assertEqual(status, 200)
 
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -1021,6 +1028,7 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 400)
         status, state = self.c.req("POST", "/api/workflow", {
             "memberId": "导演", "toolNames": ["calculator", "calculator"], "toolMaxRounds": 3,
+            "from": "UserInput",
         })
         self.assertEqual(status, 200)
         self.assertEqual(state["workflow"][0]["toolNames"], ["calculator"])
@@ -1170,6 +1178,43 @@ class AppTest(unittest.TestCase):
         self.assertFalse(bad["toolCalls"][0]["ok"])
         self.assertIn("根目录", bad["toolCalls"][0]["error"])
 
+    def test_writefile_tool_workflow(self):
+        status, tools = self.c.req("GET", "/api/tools")
+        self.assertEqual(status, 200)
+        names = [item["name"] for item in tools]
+        self.assertIn("WriteFile", names)
+
+        self.add_model("deepseek-flash", "sk-valid-key")
+        _, s = self.add_prompt("你是文档助手。")
+        pid = s["prompts"][0]["id"]
+        self.add_member("文档助手", [pid], "deepseek-flash")
+        status, _ = self.c.req("POST", "/api/workflow", {
+            "memberId": "文档助手", "toolNames": ["WriteFile"], "from": "UserInput",
+        })
+        self.assertEqual(status, 200)
+
+        # 根目录内写入成功（自动创建文件）
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "写结果"})
+        self.assertEqual(status, 200)
+        step = result["steps"][0]
+        self.assertEqual(step["toolCalls"][0]["name"], "WriteFile")
+        self.assertTrue(step["toolCalls"][0]["ok"])
+        self.assertIn("已写入文件", step["outputPrompt"])
+        written = self.data_file.parent / "result.txt"
+        self.assertEqual(written.read_text(encoding="utf-8"), "工具写入结果")
+
+        # 路径越界：拒绝写入并回喂模型
+        self.add_model("read-outside", "sk-valid-key")
+        self.add_member("越界写", [pid], "read-outside")
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "越界写", "toolNames": ["WriteFile"]})
+        self.assertEqual(status, 200)
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "越界写"})
+        self.assertEqual(status, 200)
+        bad = next(s for s in result["steps"] if s["id"] == "node-2")
+        self.assertFalse(bad["toolCalls"][0]["ok"])
+        self.assertIn("根目录", bad["toolCalls"][0]["error"])
+        self.assertFalse((self.data_file.parent.parent / "outside.txt").exists())
+
     def test_tool_loop_round_limit(self):
         status, _ = self.add_model("loop-forever", "sk-valid-key")
         self.assertEqual(status, 200)
@@ -1215,7 +1260,7 @@ class AppTest(unittest.TestCase):
         _, s = self.add_prompt("你是思考者。")
         pid = s["prompts"][0]["id"]
         self.add_member("思考者", [pid], "reasoner")
-        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "思考者"})
+        status, _ = self.c.req("POST", "/api/workflow", {"memberId": "思考者", "from": "UserInput"})
         self.assertEqual(status, 200)
         status, result = self.c.req("POST", "/api/workflow/run", {"input": "想一下"})
         self.assertEqual(status, 200)
@@ -1226,6 +1271,55 @@ class AppTest(unittest.TestCase):
         self.assertEqual(event["type"], "model_call")
         self.assertEqual(event["reasoning"], "这是模型的思考过程")
         self.assertEqual(event["output"], "回复[你是思考者。]:想一下")
+
+    def test_optional_input_output_nodes(self):
+        self.add_model("deepseek-flash", "sk-1")
+        _, s = self.add_prompt("你是导演。")
+        pid = s["prompts"][0]["id"]
+        self.add_member("导演", [pid], "deepseek-flash")
+
+        # 节点可以不连接输入/输出节点；空字符串等价于清除连接
+        status, state = self.c.req("POST", "/api/workflow", {"memberId": "导演"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(state["workflow"][0]["from"])
+        self.assertIsNone(state["workflow"][0]["to"])
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {"from": "UserInput", "to": "ShowUser"})
+        self.assertEqual(status, 200)
+        self.assertEqual(state["workflow"][0]["from"], "UserInput")
+        self.assertEqual(state["workflow"][0]["to"], "ShowUser")
+        status, state = self.c.req("PUT", "/api/workflow/node-1", {"from": "", "to": ""})
+        self.assertEqual(status, 200)
+        self.assertIsNone(state["workflow"][0]["from"])
+        self.assertIsNone(state["workflow"][0]["to"])
+        status, _ = self.c.req("PUT", "/api/workflow/node-1", {"from": None, "to": None})
+        self.assertEqual(status, 200)
+
+        # 未连接 UserInput：不提供输入也能运行，节点只收到 system 提示词
+        self.mock_server.requests.clear()
+        status, result = self.c.req("POST", "/api/workflow/run", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["output"], "通过")
+        self.assertEqual(result["steps"][0]["inputPrompt"], "你是导演。")
+        self.assertEqual(self.mock_server.requests[0]["messages"], [
+            {"role": "system", "content": "你是导演。"},
+        ])
+        status, logs = self.c.req("GET", "/api/log")
+        self.assertEqual(logs["runs"][-1]["input"], "")
+
+        # 输入提示词类型校验
+        status, _ = self.c.req("POST", "/api/workflow/run", {"input": 123})
+        self.assertEqual(status, 400)
+
+        # 连接 UserInput 后：源节点收到运行输入
+        self.c.req("PUT", "/api/workflow/node-1", {"from": "UserInput"})
+        self.mock_server.requests.clear()
+        status, result = self.c.req("POST", "/api/workflow/run", {"input": "写个计划"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.mock_server.requests[0]["messages"], [
+            {"role": "system", "content": "你是导演。"},
+            {"role": "user", "content": "写个计划"},
+        ])
+        self.assertEqual(result["output"], "回复[你是导演。]:写个计划")
 
     def test_persistence_and_restart(self):
         self.add_model("deepseek-flash", "sk-1")
